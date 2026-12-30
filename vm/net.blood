@@ -81,7 +81,7 @@ priv fn watch(st: u64) needs { Hv, Net, C, std.Unsafe } {
 
 @c_fn("flick_watch")
 pub fn flick_watch(st: u64) -> u64 {
-    provide { std.Unsafe } { provide { Hv, Net, C } { watch(st) } }
+    provide { std.Unsafe } { provide { Hv, Net, C } { prefer(st, C.this_thread()); watch(st) } }
     0
 }
 

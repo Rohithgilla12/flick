@@ -10,5 +10,5 @@ mkdir /a /b; fsck.erofs --extract=/a --preserve /w/rootfs.erofs >/dev/null; tar 
 for d in a b; do (cd /$d
   find . -mindepth 1 \( -path ./dev -o -path ./proc -o -path ./sys -o -path ./.dockerenv -o -path ./etc/hosts -o -path ./etc/hostname -o -path ./etc/resolv.conf -o -path ./etc/mtab \) -prune -o \( -type d -printf "%p %y %m %U %G\n" -o -printf "%p %y %m %U %G %n %s %l %T@\n" \) | sed "s/\.[0-9]*$//" | sort > /$d.meta
   find . \( -path ./dev -o -path ./proc -o -path ./sys -o -path ./etc/hosts -o -path ./etc/hostname -o -path ./etc/resolv.conf -o -path ./.dockerenv \) -prune -o -type f -print0 | sort -z | xargs -0 -r sha256sum > /$d.sum); done
-diff /a.meta /b.meta | head -8 && diff /a.sum /b.sum | head -8; echo "compared $(wc -l < /a.meta) entries, $(wc -l < /a.sum) file contents, differences: $(diff /a.meta /b.meta | grep -c "^[<>]" || true) $(diff /a.sum /b.sum | grep -c "^[<>]" || true)"'
+diff /a.meta /b.meta | head -8 && diff /a.sum /b.sum | head -8; echo "compared $(wc -l < /a.meta) entries, $(wc -l < /a.sum) file contents, differences: $(diff /a.meta /b.meta | grep -c "^[-+][^-+]" || true) $(diff /a.sum /b.sum | grep -c "^[-+][^-+]" || true)"'
 rm "$2/export.tar"

@@ -4,6 +4,9 @@
 usage: import.py REF OUTDIR [--docker|--registry]
 
 Like docker run, it prefers an image that the local Docker already has, and otherwise asks the registry.
+
+Python images often leave out compiled bytecode, so every new container compiles the modules it imports again. Here the
+image's own Python compiles them once, and the result is stored where Python looks for it. FLICK_PYC=0 turns this off.
 """
 import concurrent.futures, glob, gzip, hashlib, io, json, os, re, shutil, stat, struct, subprocess, sys, tarfile, tempfile, urllib.error, urllib.request
 
@@ -77,9 +80,14 @@ class Registry:
                 raise ImportFailed(f"no arm64 Linux build of this image (it has: {', '.join(has)})")
             m = self.manifest(arm[0]["digest"])
         with concurrent.futures.ThreadPoolExecutor(6) as ex:
-            layers = list(ex.map(lambda l: self.blob(l["digest"], into), m["layers"]))
+            layers = list(ex.map(lambda digest: self.blob(digest, into), topmost(l["digest"] for l in m["layers"])))
         with open(self.blob(m["config"]["digest"], into)) as f:
             return json.load(f), layers
+
+
+def topmost(layers):
+    """Keeps only the last of equal layers. It already covers or hides all that an earlier one could add."""
+    return list(dict.fromkeys(reversed(list(layers))))[::-1]
 
 
 def from_docker(ref, into):
@@ -233,6 +241,71 @@ def merge(layers, hot, cold):
     return nodes
 
 
+MODULE = re.compile(r"(?:^|.*/)lib/python3(?:\.(\d+))?/(?!test/|(?:.*/)?__pycache__/).*\.py")
+COMPILE = """
+import os, py_compile, sys
+out = sys.stdout.buffer
+for name in sys.argv[1:]:
+    try:
+        py_compile.compile("/" + name, "/tmp/pyc", doraise=True, optimize=0, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+        with open("/tmp/pyc", "rb") as f: code = f.read()
+    except Exception: code = b""
+    out.write(len(code).to_bytes(4, "little") + code)
+"""
+
+
+def uncompiled(nodes):
+    """The library modules that have no bytecode, by the interpreter that would import them."""
+    pythons = {}
+    for p, n in nodes.items():
+        m = re.fullmatch(r"(?:.*/)?bin/python3\.(\d+)", p)
+        if m and stat.S_ISREG(n.mode) and n.mode & 0o111:
+            pythons.setdefault(m[1], p)
+    found = {}
+    for p, n in nodes.items():
+        m = MODULE.fullmatch(p)
+        # Debian keeps packages for its one Python 3 in lib/python3.
+        minor = m and (m[1] or (next(iter(pythons)) if len(pythons) == 1 else None))
+        if minor in pythons and stat.S_ISREG(n.mode) and n.size and bytecode_path(p, minor) not in nodes:
+            found.setdefault(minor, []).append(p)
+    return {(minor, pythons[minor]): sorted(paths) for minor, paths in found.items()}
+
+
+def bytecode_path(p, minor):
+    folder, _, base = p.rpartition("/")
+    return f"{folder}/__pycache__/{base[:-3]}.cpython-3{minor}.pyc"
+
+
+def compile_python(nodes, folder):
+    """Runs the image in `folder` in a few VMs that compile its modules. Returns (module, bytecode path, bytecode) for each."""
+    root, workers = os.path.dirname(os.path.realpath(__file__)), min(6, os.cpu_count() or 1)
+    vm, snap = os.path.join(root, "bin/flick-vm"), os.path.join(folder, "compile.snap")
+    todo = uncompiled(nodes)
+    if not todo:
+        return []
+    subprocess.run([vm, "freeze", folder, snap, os.path.join(root, "kernel/Image"), os.path.join(root, "guest"), "1", "1024"],
+                   check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+
+    def work(job):
+        python, paths = job
+        done = subprocess.run([vm, "once", snap, "/" + python, "-I", "-c", COMPILE, *paths], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=300).stdout
+        out, at = [], 0
+        for _ in paths:
+            size = int.from_bytes(done[at : at + 4], "little")
+            out.append(done[at + 4 : at + 4 + size])
+            at += 4 + size
+        if at != len(done):
+            raise ValueError("incomplete answer")
+        return out
+
+    jobs = [(minor, python, paths[i : i + 200]) for (minor, python), paths in todo.items() for i in range(0, len(paths), 200)]
+    with concurrent.futures.ThreadPoolExecutor(workers) as ex:
+        results = list(ex.map(lambda j: work(j[1:]), jobs))
+    # No code means the file is not valid for this Python, such as a template.
+    return [(p, bytecode_path(p, minor), code) for (minor, _, paths), codes in zip(jobs, results) for p, code in zip(paths, codes) if code]
+
+
 def pack_xattrs(xattrs):
     if not xattrs:
         return b""
@@ -261,11 +334,14 @@ def dir_blocks(entries):
     return bytes(out)
 
 
-def write_erofs(nodes, out, name):
+def write_erofs(nodes, out, name, cold_at):
+    """`cold_at` is the block where the cold files start: their own numbers count from there."""
     children = {p: [] for p, n in nodes.items() if n.is_dir}
     for p in nodes:
         if p:
             children[p.rpartition("/")[0]].append(p)
+    for n in nodes.values():
+        n.nlink = 0
     order, seen, at = [], set(), 64
     for p in [""] + sorted(x for x in nodes if x):
         n = nodes[p]
@@ -295,7 +371,7 @@ def write_erofs(nodes, out, name):
         special = stat.S_IFMT(n.mode) in (stat.S_IFCHR, stat.S_IFBLK)
         layout = 2 if n.link is not None else 0
         meta[n.nid * 32 : n.nid * 32 + 64] = struct.pack("<HHHHQIIIIQII16x", 1 | layout << 1, (len(x) - 12) // 4 + 1 if x else 0, n.mode, 0, n.size,
-                                                       n.rdev if special else n.blk, n.ino, n.uid, n.gid, n.mtime, 0, n.nlink)
+                                                       n.rdev if special else n.blk + (cold_at if n.cold else 0), n.ino, n.uid, n.gid, n.mtime, 0, n.nlink)
         tail = x + (n.link or b"")
         meta[n.nid * 32 + 64 : n.nid * 32 + 64 + len(tail)] = tail
     out.data(io.BytesIO(bytes(meta)), len(meta))
@@ -330,6 +406,17 @@ def spec(config):
     return b"".join(t.encode() + s.encode() + b"\0" for t, s in out)
 
 
+def finish(nodes, out, cold, name):
+    """Writes the cold files and all metadata after the hot files. Returns where the hot files end."""
+    hot = out.blk
+    cold.f.seek(0)
+    size = os.fstat(cold.f.fileno()).st_size
+    if size:
+        out.data(cold.f, size)
+    write_erofs(nodes, out, name, hot)
+    return hot
+
+
 def main():
     args = [a for a in sys.argv[1:] if a not in ("--docker", "--registry")]
     if len(args) != 2:
@@ -341,19 +428,31 @@ def main():
         config, layers = from_docker(ref, tmp) if "--docker" in sys.argv or "--registry" not in sys.argv and docker_has(ref) else Registry(ref).fetch(tmp)
         if config.get("architecture") != "arm64":
             raise ImportFailed(f"image is for {config.get('architecture')}, and flick runs arm64 only")
-        os.makedirs(outdir, exist_ok=True)
-        part = os.path.join(outdir, "rootfs.part")
-        with open(part, "wb") as f, open(os.path.join(tmp, "cold"), "w+b") as rest:
+        part = os.path.join(tmp, "rootfs.erofs")
+        with open(part, "w+b") as f, open(os.path.join(tmp, "cold"), "w+b") as rest:
             out, cold = Writer(f, 1), Writer(rest, 0)
             nodes = merge(layers, out, cold)
-            hot = min(out.blk * BLOCK, HOT_MAX)
-            rest.seek(0)
-            moved = out.data(rest, os.path.getsize(rest.name)) if cold.blk else 0
-            for n in {id(n): n for n in nodes.values() if n.cold}.values():
-                n.blk += moved
-            write_erofs(nodes, out, ref)
+            hot = finish(nodes, out, cold, ref)
+            if os.environ.get("FLICK_PYC") != "0":
+                with open(os.path.join(tmp, "spec"), "wb") as s:
+                    s.write(b"H0\0")
+                f.flush()
+                try:
+                    compiled = compile_python(nodes, tmp)
+                except (OSError, ValueError, subprocess.SubprocessError) as e:
+                    print(f"flick: {ref} works, but its Python modules could not be compiled ahead of time ({type(e).__name__})", file=sys.stderr)
+                    compiled = []
+                if compiled:
+                    out.blk = hot
+                    for module, path, code in compiled:
+                        src = nodes[module]
+                        nodes.setdefault(path.rpartition("/")[0], Node(stat.S_IFDIR | 0o755, src.uid, src.gid, src.mtime))
+                        n = nodes[path] = Node(stat.S_IFREG | 0o644, src.uid, src.gid, src.mtime)
+                        n.size, n.blk = len(code), out.data(io.BytesIO(code), len(code))
+                    hot = finish(nodes, out, cold, ref)
+        os.makedirs(outdir, exist_ok=True)
         with open(os.path.join(outdir, "spec"), "wb") as f:
-            f.write(spec(config) + b"H%d\0" % hot)
+            f.write(spec(config) + b"H%d\0" % min(hot * BLOCK, HOT_MAX))
         # A snapshot only works with the exact image it was made from.
         for old in glob.glob(os.path.join(glob.escape(outdir), "*.snap")):
             os.remove(old)

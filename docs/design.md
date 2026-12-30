@@ -72,17 +72,20 @@ Large amounts of data, two runs each: about 1,000 MB/s into a command (Docker ab
 
 ### CI jobs
 
-A separate run after `exec` was added. Flask 3.1.3 with its own pinned dependencies, every job in a fresh container, 1 CPU for flick and all 12 for Docker. Sides alternate after one warm-up round, and both must pass the same number of tests. Load average about 4.
+Flask 3.1.3 with its own pinned dependencies, every job in a fresh container, 1 CPU for flick and all 12 for Docker. Sides alternate after one warm-up round, and both must pass the same number of tests. Version 0.2.0, on a Mac in normal use (load average 6 to 10).
 
 | Median of 3 | Docker | flick | Ratio |
 |---|---|---|---|
 | 100 `echo` steps, one after another (12 runs for flick) | 23.05 s | 0.50 s | 46x |
-| 5 suites, each starting its own Postgres 18, a schema, and 10 checks through `exec` | 6.81 s | 3.63 s | 1.9x |
-| 22 test files in a fresh machine each, 4 at a time (488 tests) | 5.60 s | 3.79 s | 1.5x |
-| The same, one after another | 17.78 s | 14.04 s | 1.3x |
-| Whole suite on Python 3.11, 3.12, 3.13, and 3.14 (1,952 tests), `mypy`, and `ruff` | 8.54 s | 7.13 s | 1.2x |
+| 22 test files in a fresh machine each, 4 at a time (488 tests) | 9.37 s | 1.92 s | 4.9x |
+| The same, one after another | 19.23 s | 6.82 s | 2.8x |
+| Whole suite on Python 3.11, 3.12, 3.13, and 3.14 (1,952 tests), again in the same checkout | 7.85 s | 3.56 s | 2.2x |
+| 5 suites, each starting its own Postgres 18, a schema, and 10 checks through `exec` | 7.88 s | 3.92 s | 2.0x |
+| Whole suite on the 4 Pythons in a new checkout, `mypy`, and `ruff` | 10.09 s | 6.57 s | 1.5x |
 
-flick saves roughly 0.2 s for each container, whatever runs inside. So the ratio is large for short steps and small for long ones. An earlier run of the 100 steps gave 22.39 s against 0.43 s, and one with more load 24.39 s against 0.64 s.
+flick saves roughly 0.2 s for each container, whatever runs inside. So the ratio is large for short steps and small for long ones. The 100 steps are from a quiet Mac (load about 4). On the busier one they took 34.81 s against 0.48 s, and we quote the smaller ratio. An earlier run gave 22.39 s against 0.43 s, and one with more load 24.39 s against 0.64 s.
+
+Version 0.1.0 on the quiet Mac, in the order of the table without the third row: 3.79, 14.04, 3.63, and 7.13 s for flick, and 5.60, 17.78, 6.81, and 8.54 s for Docker. So Docker lost up to two thirds more time to the load, while flick became faster. Two changes did that: Python modules compiled once for each image, and a thread priority that macOS respects on a busy Mac. On an idle Mac only the first one helps.
 
 ## How it works, one step at a time
 
@@ -171,6 +174,9 @@ The guest's clock runs on a counter that stands still while the Mac sleeps. The 
 | Answer file messages in the VM process | A separate file server | Nothing extra to start. Cost: that process must not trust the guest |
 | One snapshot for each size | One large VM with Linux limits, as Docker does | Extra CPUs cost every small command 0.1 to 0.6 ms. Cost: a short wait the first time |
 | One snapshot for each size | Add CPUs and memory after waking | That work would happen while the user waits. Not built or measured |
+| Compile Python's modules once, when an image is prepared | Leave the image exactly as it is | Official Python images hold no bytecode, so every new container compiled the standard library again: 60% of the work of importing pytest and Flask. Cost: files that the image does not have, about 20 MB, and a longer first use. `FLICK_PYC=0` turns it off |
+| Compile Python's modules once, when an image is prepared | Keep a bytecode cache that VMs write to | One VM could then change what the next one runs |
+| A set thread priority, 37 | macOS's quality of service | macOS drops that for good once a thread has asked to run at once, as the CPU thread does when a command arrives, and ignores it in programs that some apps start. On a very busy Mac such a VM got 2% of a core. Cost: a long command in flick goes ahead of ordinary background work |
 | 1 CPU by default | 4 by default | Most commands are short. `FLICK_CPUS` and `FLICK_MEMORY` change it. Cost: heavy commands are slower unless you ask |
 | Fresh memory for the empty parts of a snapshot | Read them from the file | Using 3 GB took 0.66 s instead of 0.9 s, and no longer fills the Mac's file cache with another 3 GB of zeros |
 | Each server looks after itself | One background service, as Docker has | Less code, and no single point of failure. Cost: no restart policy |

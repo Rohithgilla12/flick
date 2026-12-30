@@ -31,6 +31,14 @@ const NOT_SUPPORTED: u64 = 0xffffffffffffffff
 const ALREADY_ON: u64 = 0xfffffffffffffffc
 const INVALID: u64 = 0xfffffffffffffffe
 
+/// Gives a thread the priority of work that the user waits for: 37, where ordinary programs have 31. macOS counts from
+/// the priority of the process, which is lower if a background job started the pool. The usual way, a quality of service,
+/// does not survive `hurry`, and has no effect at all in programs started by some apps.
+fn prefer(st: u64, thread: u32) needs { C, std.Unsafe } {
+    poke32(st + T_BYTE + 128, (37 - 31 + C.nice_of(0, 0)).to_u32())
+    let _ = C.schedule(thread, 3, st + T_BYTE + 128, 1)
+}
+
 priv fn page_of(st: u64, i: u64) -> u64 needs { std.Unsafe } { peek(st, T_CPUS) + i * PAGE }
 priv fn waking(st: u64) -> bool needs { std.Unsafe } { peek(peek(st, T_HEAD), 0) == MAGIC }
 
@@ -43,7 +51,7 @@ priv fn report(me: u64) needs { C, std.Unsafe } {
 priv fn extra_cpu(me: u64) needs { Hv, C, std.Unsafe } {
     let st = peek(me, P_STATE)
     let i = peek(me, P_INDEX)
-    let _ = C.qos(0x21, 0)
+    prefer(st, C.this_thread())
     let cpu = new_cpu(i)
     poke(me, P_ID, cpu.id)
     report(me)

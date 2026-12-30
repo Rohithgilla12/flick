@@ -1,6 +1,6 @@
 """Terminals, signals, dropped clients, pool start, idle shutdown. Independent checks run in parallel."""
 import faulthandler; faulthandler.dump_traceback_later(75,exit=True)
-import subprocess,os,pty,time,signal,struct,fcntl,termios,select,tempfile,shutil,sys
+import subprocess,os,pty,re,time,signal,struct,fcntl,termios,select,tempfile,shutil,sys
 from concurrent.futures import ThreadPoolExecutor
 F=os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),'bin/flick'); S=os.path.join(os.path.dirname(os.path.dirname(F)),'store'); A='alpine:3'
 def flick(*a,**k): return subprocess.run([F,*a],capture_output=True,text=True,timeout=30,stdin=k.pop('stdin',subprocess.DEVNULL),**k)
@@ -82,6 +82,29 @@ def t_burst():
     assert all(x.stdout==f'{i}\n' and x.returncode==i%7 for i,x in enumerate(r)),[(x.returncode,x.stderr) for x in r][:5]
 def t_long(): r=flick('run',A,'sh','-c','sleep 12; date +%s'); assert abs(int(r.stdout)-time.time())<2,(r.stdout,time.time())
 def t_clock_after_wait(): time.sleep(6); r=flick('run','ubuntu:24.04','date','+%s.%N'); assert abs(float(r.stdout)-time.time())<.3,(r.stdout,time.time())
+def t_priority():
+    # A pool that a background job started must not hold back everyone who uses it later.
+    n='nice:1'; d=own(n)
+    try:
+        assert subprocess.run(['nice','-n','10',F,'run',n,'true'],stdin=subprocess.DEVNULL).returncode==0
+        p=subprocess.Popen([F,'run',n,'sh','-c','timeout 4 sh -c "while :; do :; done"; true'],stdin=subprocess.DEVNULL); best=0; end=time.time()+3
+        while time.time()<end:
+            time.sleep(.3)
+            for l in procs(n):
+                for r in subprocess.run(['ps','-M','-p',l.split()[0]],capture_output=True,text=True).stdout.splitlines()[1:]:
+                    m=re.search(r' (\d+\.\d) +R +(\d+)',r)
+                    if m and float(m[1])>5: best=max(best,int(m[2]))
+        p.wait(10); assert 35<=best<=47,best
+    finally: flick('stop',n); time.sleep(.5); shutil.rmtree(d)
+def t_python_compiled():
+    # The image has no bytecode for its standard library, and Python accepts what flick added: it compiles nothing again.
+    r=flick('run','python:3.14-slim-trixie','python','-v','-c','import json,asyncio,http.server'); assert r.returncode==0 and r.stderr.count(' matches /usr/local/lib/python3.14/')>100 and 'wrote ' not in r.stderr,(r.returncode,r.stderr[-300:])
+    r=flick('run','python:3.14-slim-trixie','python','-c','import json; print(json.JSONDecoder.decode.__code__.co_filename)'); assert r.stdout=='/usr/local/lib/python3.14/json/decoder.py\n',r
+def t_repeated_layer():
+    # Builders add the same empty layer for every WORKDIR, so an image can list one layer several times (Grafana and n8n do).
+    import importlib.util
+    spec=importlib.util.spec_from_file_location('flick_import',os.path.join(os.path.dirname(os.path.realpath(__file__)),'..','import.py')); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+    assert m.topmost(['a','e','b','e','c'])==['a','b','e','c']
 tests=[(k[2:],f) for k,f in list(globals().items()) if k.startswith('t_') and (len(sys.argv)<2 or sys.argv[1] in k)]
 def go(t):
     try: a=time.time(); t[1](); return t[0]+f' {time.time()-a:.1f}s',None

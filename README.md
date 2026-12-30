@@ -7,9 +7,9 @@ $ flick run alpine echo hello
 hello
 ```
 
-![A race: 100 containers one after another. flick is done after 0.50 s, when Docker is on its second](docs/race.gif)
+![A hurdle race: 100 containers one after another. flick is done after 0.50 s, when Docker is on its second](docs/race.gif)
 
-Every block lands at its recorded time. [Watch the whole film (30 s)](https://github.com/Rohithgilla12/flick/releases/download/v0.1.0/flick-launch.mp4), in which Docker finishes too.
+Every hurdle is a container, cleared at its recorded time. [Watch the whole film (30 s)](https://github.com/Rohithgilla12/flick/releases/download/v0.2.0/flick-launch.mp4), in which Docker finishes too.
 
 There is no service to install or start. It is written in [Blood](https://github.com/anomalyco/blood), with a small C program inside the VM.
 
@@ -61,12 +61,17 @@ flick removes the waiting around the work, and not the work itself. So the gain 
 | Job | Docker | flick | |
 |---|---|---|---|
 | 100 short steps, one after another | 23.0 s | 0.50 s | **46x** |
-| 5 test suites, each with its own new Postgres | 6.8 s | 3.6 s | **1.9x** |
-| Flask's 22 test files, each in a fresh machine, 4 at a time | 5.6 s | 3.8 s | **1.5x** |
-| The same, one after another | 17.8 s | 14.0 s | **1.3x** |
-| Flask's whole suite on Python 3.11 to 3.14 (1,952 tests), type check, and lint | 8.5 s | 7.1 s | **1.2x** |
+| Flask's 22 test files, each in a fresh machine, 4 at a time | 9.4 s | 1.9 s | **4.9x** |
+| The same, one after another | 19.2 s | 6.8 s | **2.8x** |
+| Flask's whole suite on Python 3.11 to 3.14 (1,952 tests), run again in the same checkout | 7.8 s | 3.6 s | **2.2x** |
+| 5 test suites, each with its own new Postgres | 7.9 s | 3.9 s | **2.0x** |
+| The whole suite on the 4 Pythons in a new checkout, with type check and lint | 10.1 s | 6.6 s | **1.5x** |
 
-Every job ran in a fresh container on both sides, sides alternated, and both had to pass the same number of tests. Medians of 3 runs, or 12 for flick's short steps. Images were already on the machine, so downloads do not count. Run it yourself with `python3 bench/ci.py FOLDER`.
+Every job ran in a fresh container on both sides, sides alternated, and both had to pass the same number of tests. Medians of 3 runs, or 12 for flick's short steps. Images were already on the machine, so downloads do not count.
+
+The first row was measured on a quiet Mac, and the others on a Mac in normal use (load average 6 to 10). Docker loses more time there, so expect smaller ratios on an idle Mac. Much of the gain in the Python rows comes from one thing: official Python images have no compiled standard library, so every new container compiles it again. flick does that once, when it prepares the image. A Docker image that you build with compiled modules would gain that part too.
+
+Run it yourself with `python3 bench/ci.py FOLDER`.
 
 **Where this applies:** a Mac you own that runs CI jobs, or the same checks on your laptop before you push. flick does not run on Linux, and GitHub's hosted macOS runners [do not support nested virtualisation](https://docs.github.com/en/actions/reference/runners/github-hosted-runners), so it cannot run there either.
 

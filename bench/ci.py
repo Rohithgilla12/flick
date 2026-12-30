@@ -5,13 +5,15 @@ usage: ci.py FOLDER [ROUNDS] [KIND...]    FOLDER receives Flask's source and its
 matrix     the test suite on Python 3.11 to 3.14, a type check, and a lint, one after another
 isolated   every test file in a fresh machine of its own, one after another
 together   the same, 4 at a time
+rerun      the test suite on Python 3.11 to 3.14 again and again in the same checkout, with Python's usual settings: it
+           keeps its compiled files in the checkout, and every run after the first uses them. The other kinds turn that off
 steps      100 short steps (`echo` in Alpine), one after another
 databases  5 suites, each with its own new Postgres: start it, wait until it answers, load a schema, make 10 checks
            with `exec`, and throw it away. Syncing to disk is off, as usual for tests, so Docker does not wait for it
 
 Sides alternate, and every job must succeed with the same number of passed tests on both sides.
 """
-import collections, glob, json, os, re, statistics, subprocess, sys, time
+import collections, glob, json, os, re, shutil, statistics, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -46,8 +48,8 @@ def prepare(top):
     return src
 
 
-def job(prog, top, v, *cmd):
-    r = sh(prog, "run", "--rm", "-v", f"{top}/flask:/w", "-v", f"{top}/deps-{v}:/d:ro", "-w", "/w", "-e", "PYTHONPATH=/d:/w/src", "-e", "PYTHONDONTWRITEBYTECODE=1", f"python:{v}-slim", *cmd)
+def job(prog, top, v, *cmd, checkout="flask", settings=("-e", "PYTHONDONTWRITEBYTECODE=1")):
+    r = sh(prog, "run", "--rm", "-v", f"{top}/{checkout}:/w", "-v", f"{top}/deps-{v}:/d:ro", "-w", "/w", "-e", "PYTHONPATH=/d:/w/src", *settings, f"python:{v}-slim", *cmd)
     assert r.returncode == 0, (prog, cmd, r.stdout[-600:], r.stderr[-600:])
     m = re.search(r"(\d+) passed", r.stdout)
     return int(m[1]) if m else 0
@@ -74,6 +76,13 @@ def isolated(prog, top):
 def together(prog, top):
     with ThreadPoolExecutor(4) as ex:
         return sum(ex.map(lambda f: job(prog, top, "3.14", *PYTEST, f), files(top)))
+
+
+def rerun(prog, top):
+    side = "again-" + os.path.basename(prog)  # each side has its own, so neither uses files that the other compiled
+    if not os.path.exists(f"{top}/{side}"):
+        shutil.copytree(f"{top}/flask", f"{top}/{side}", symlinks=True)
+    return sum(job(prog, top, v, *PYTEST, checkout=side, settings=()) for v in VERSIONS)
 
 
 def steps(prog, top):
@@ -105,7 +114,7 @@ def databases(prog, top):
     return 50
 
 
-KINDS = (steps, databases, matrix, isolated, together)
+KINDS = (steps, databases, matrix, rerun, isolated, together)
 
 
 def main():

@@ -144,7 +144,10 @@ priv fn pump(st: u64) needs { Hv, C, std.Unsafe } {
         poll_slot(p, 1, if wanted && !waiting { input } else { -1 })
         poll_slot(p, 2, as_fd(peek(st, T_ACK_R)))
         if C.poll(p, 3, if hurried { HURRY_MS } else { CLOCK_CHECK_MS }) == 0 {
-            if hurried && peek(st, T_CPU) != 0 { let _ = C.schedule(peek(st, T_CPU).to_u32(), 1, 0, 0) }
+            if hurried && peek(st, T_CPU) != 0 {
+                let _ = C.schedule(peek(st, T_CPU).to_u32(), 1, 0, 0)
+                prefer(st, peek(st, T_CPU).to_u32())
+            }
             hurried = false
             continue
         }
@@ -196,7 +199,7 @@ priv fn hurry(st: u64) needs { C, std.Unsafe } {
 
 @c_fn("flick_pump")
 pub fn flick_pump(st: u64) -> u64 {
-    provide { std.Unsafe } { provide { Hv, C } { pump(st) } }
+    provide { std.Unsafe } { provide { Hv, C } { prefer(st, C.this_thread()); pump(st) } }
     0
 }
 
@@ -530,7 +533,7 @@ priv fn wake(snap: str, mode: Mode, lifeline: u64) needs { Hv, Net, Files, C, st
     restore_gic(head)
     release_cpus(st)
     let _ = C.signal(13, 1)
-    let _ = C.qos(0x21, 0)
+    prefer(st, C.this_thread())
     run(st, cpu, mem, ram, mode)
 }
 
