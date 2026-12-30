@@ -7,6 +7,10 @@ $ flick run alpine echo hello
 hello
 ```
 
+![A race: 100 containers one after another. flick is done after 0.50 s, when Docker is on its second](docs/race.gif)
+
+Every block lands at its recorded time. [Watch the whole film (30 s)](https://github.com/Rohithgilla12/flick/releases/download/v0.1.0/flick-launch.mp4), in which Docker finishes too.
+
 There is no service to install or start. It is written in [Blood](https://github.com/anomalyco/blood), with a small C program inside the VM.
 
 ## Install
