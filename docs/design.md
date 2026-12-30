@@ -13,7 +13,7 @@ flick stop web
 
 ## Results
 
-Whole process, sides interleaved in one run, every output checked, load average about 6 on 12 cores. "Docker" is Docker Engine 29.8.2 in OrbStack throughout. Docker Desktop was not measured.
+Whole process, sides interleaved in one run, every output checked, load average about 6 on 12 cores. "Docker" is Docker Engine 29.8.2 in OrbStack throughout, except in the next section.
 
 | `echo hello` | n | Median | p95 |
 |---|---|---|---|
@@ -32,6 +32,21 @@ Whole process, sides interleaved in one run, every output checked, load average 
 | 50 commands, 12 at once: flick 0.07 s, Docker 4.7 s | 1 | | |
 
 That experiment measured 5.4 ms a day earlier, when the machine was quieter. Compare only within one run.
+
+### Docker Desktop
+
+A later run with flick 0.3.0, OrbStack, and Docker Desktop 4.103.0 (engine 29.10.2) at their default settings, sides in random order, load average 4 to 5. Median, with the range:
+
+| | n | Docker Desktop | OrbStack | flick |
+|---|---|---|---|---|
+| `echo hello` | 40 | 135 ms (108 to 170) | 242 ms (213 to 310) | 5.4 ms (4.5 to 8.2) |
+| Python `print(7)` | 20 | 147 ms (134 to 166) | 257 ms (220 to 289) | 13.0 ms (12.0 to 19.3) |
+| `run -d` until nginx answers its first page | 10 | 99 ms (94 to 129) | 164 ms (129 to 205) | 21 ms (18 to 26) |
+| `exec` `echo hi` | 30 | 36 ms (33 to 45) | 38 ms (35 to 46) | 4.1 ms (3.6 to 5.4) |
+| `stop` nginx | 10 | 141 ms (126 to 164) | 183 ms (166 to 210) | 23 ms (15 to 24) |
+| 100 `echo` commands | 3 | 12.5 s | 22.8 s | 0.45 s |
+
+Docker Desktop starts containers in about half the time of OrbStack here, and is much slower with large shared folders: `find -size +100k` over 92,447 files took 8.24 s, against 0.66 s in OrbStack and 0.48 s in flick. We do not know why. The CI jobs below were measured only against OrbStack.
 
 ### Different sizes
 

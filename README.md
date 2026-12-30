@@ -9,7 +9,7 @@ hello
 
 ![A hurdle race: 100 containers one after another. flick is done after 0.50 s, when Docker is on its second](docs/race.gif)
 
-Every hurdle is a container, cleared at its recorded time. [Watch the whole film (30 s)](https://github.com/Rohithgilla12/flick/releases/download/v0.2.0/flick-launch.mp4), in which Docker finishes too.
+Every hurdle is a container, cleared at its recorded time. [Watch the whole film (30 s)](https://github.com/Rohithgilla12/flick/releases/download/v0.2.0/flick-launch.mp4), in which Docker finishes too. "Docker" there is OrbStack. Docker Desktop needed 12.5 s for the same 100 containers, about half as long as OrbStack.
 
 There is no service to install or start. It is written in [Blood](https://github.com/anomalyco/blood), with a small C program inside the VM.
 
@@ -42,39 +42,40 @@ The first use of an image downloads it and saves a frozen VM of it, which takes 
 
 ## How fast
 
-Apple M2 Max, 12 cores, macOS 27.3. "Docker" is Docker Engine 29.8.2 in OrbStack. Docker Desktop was not measured. Times are medians of the whole command, as a user would see it.
+Apple M2 Max, 12 cores, macOS 27.3. OrbStack has Docker Engine 29.8.2, and Docker Desktop 4.103.0 has 29.10.2, both with their default settings. Times are medians of the whole command, as a user would see it, and all three took turns in one run.
 
-| | flick | Docker | |
-|---|---|---|---|
-| `run alpine echo hello` | 4.7 ms | 224 ms | 48x |
-| `run python python3 -c 'print(7)'` | 17.8 ms | 237 ms | 13x |
-| `run -d nginx` until its first page | 20 ms | 203 ms | 10x |
-| `exec` in a running server, `echo` | 4.6 ms | 56 ms | 12x |
-| `stop` nginx | 24 ms | 174 ms | 7x |
+| | flick | Docker Desktop | OrbStack | flick against the faster one |
+|---|---|---|---|---|
+| `run alpine echo hello` | 5.4 ms | 135 ms | 242 ms | **25x** |
+| `run python python3 -c 'print(7)'` | 13 ms | 147 ms | 257 ms | **11x** |
+| `run -d nginx` until its first page | 21 ms | 99 ms | 164 ms | **4.8x** |
+| `exec` in a running server, `echo` | 4.1 ms | 36 ms | 38 ms | **8.7x** |
+| `stop` nginx | 23 ms | 141 ms | 183 ms | **6.2x** |
+| 100 `echo` commands, one after another | 0.45 s | 12.5 s | 22.8 s | **28x** |
 
-macOS itself needs 2.9 ms to launch any program at all.
+10 to 40 runs each, and 3 for the last row. Run it yourself with `python3 bench/short.py`. macOS itself needs 2.9 ms to launch any program at all.
 
 ### Big projects
 
 A shared folder (`-v "$PWD:/w"`) with a `node_modules` of 92,447 files and folders:
 
-| | flick | Docker | |
-|---|---|---|---|
-| `ls -lR` | 0.49 s | 2.80 s | **5.7x** |
-| Read every file (`tar`) | 2.25 s | 3.51 s | **1.6x** |
-| `find -size +100k` | 0.43 s | 0.64 s | **1.5x** |
-| `du -s` | 0.42 s | 0.60 s | **1.4x** |
-| `grep -r` | 3.31 s | 3.56 s | 1.1x |
-| `tsc` | 0.38 s | 0.40 s | the same |
-| `webpack` | 1.07 s | 0.90 s | 0.8x |
+| | flick | OrbStack | Docker Desktop | flick against the faster one |
+|---|---|---|---|---|
+| `ls -lR` | 0.50 s | 2.71 s | 6.83 s | **5.4x** |
+| Read every file (`tar`) | 2.44 s | 4.40 s | 15.5 s | **1.8x** |
+| `du -s` | 0.45 s | 0.66 s | 8.05 s | **1.5x** |
+| `find -size +100k` | 0.48 s | 0.66 s | 8.24 s | **1.4x** |
+| `find`, names only | 0.50 s | 0.67 s | 2.08 s | 1.3x |
+| `grep -r` | 3.76 s | 3.93 s | 14.2 s | about the same |
+| `npm ls --all` | 0.52 s | 0.63 s | 0.56 s | about the same |
 
-Medians of 5 runs, with 1 CPU for flick and 12 for Docker. Run it yourself with `python3 bench/folders.py PROJECT`. A large `npm ci` needs more than the default 1 GB of memory: use `-m 4g`.
+Medians of 3 runs, with 1 CPU for flick and 12 for the others. Compilers gain nothing: `tsc` took 0.38 s against 0.40 s in OrbStack, and `webpack` 1.07 s against 0.90 s. Run it yourself with `python3 bench/folders.py PROJECT`. A large `npm ci` needs more than the default 1 GB of memory: use `-m 4g`.
 
 ### CI jobs
 
 flick removes the waiting around the work, and not the work itself. So the gain depends on how long your steps are.
 
-| Job | Docker | flick | |
+| Job | OrbStack | flick | |
 |---|---|---|---|
 | 100 short steps, one after another | 23.0 s | 0.50 s | **46x** |
 | Flask's 22 test files, each in a fresh machine, 4 at a time | 9.4 s | 1.9 s | **4.9x** |
@@ -83,15 +84,17 @@ flick removes the waiting around the work, and not the work itself. So the gain 
 | 5 test suites, each with its own new Postgres | 7.9 s | 3.9 s | **2.0x** |
 | The whole suite on the 4 Pythons in a new checkout, with type check and lint | 10.1 s | 6.6 s | **1.5x** |
 
+These jobs were not measured with Docker Desktop, which starts containers in about half the time of OrbStack. So expect smaller ratios against it.
+
 Every job ran in a fresh container on both sides, sides alternated, and both had to pass the same number of tests. Medians of 3 runs, or 12 for flick's short steps. Images were already on the machine, so downloads do not count.
 
-The first row was measured on a quiet Mac, and the others on a Mac in normal use (load average 6 to 10). Docker loses more time there, so expect smaller ratios on an idle Mac. Much of the gain in the Python rows comes from one thing: official Python images have no compiled standard library, so every new container compiles it again. flick does that once, when it prepares the image. A Docker image that you build with compiled modules would gain that part too.
+The first row was measured on a quiet Mac, and the others on a Mac in normal use (load average 6 to 10). OrbStack loses more time there, so expect smaller ratios on an idle Mac. Much of the gain in the Python rows comes from one thing: official Python images have no compiled standard library, so every new container compiles it again. flick does that once, when it prepares the image. A Docker image that you build with compiled modules would gain that part too.
 
 Run it yourself with `python3 bench/ci.py FOLDER`.
 
 **Where this applies:** a Mac you own that runs CI jobs, or the same checks on your laptop before you push. flick does not run on Linux, and GitHub's hosted macOS runners [do not support nested virtualisation](https://docs.github.com/en/actions/reference/runners/github-hosted-runners), so it cannot run there either.
 
-**When Docker is faster:** one long, heavily parallel job at the default size. Docker uses all cores, and flick gives a VM 1 CPU unless you ask for more. Compiling Python's standard library took 1.46 s with 1 CPU, 0.48 s with `--cpus 8`, and 0.87 s in Docker.
+**When Docker is faster:** one long, heavily parallel job at the default size. Docker uses all cores, and flick gives a VM 1 CPU unless you ask for more. Compiling Python's standard library took 1.46 s with 1 CPU, 0.48 s with `--cpus 8`, and 0.87 s in OrbStack.
 
 ## How it works
 
