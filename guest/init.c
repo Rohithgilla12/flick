@@ -347,7 +347,8 @@ static int serve(struct kid k, int real) {
       uint64_t m = *(volatile uint64_t *)(share + S_FUSELEN);
       if (!m || m > sizeof message) continue;
       memcpy(message, (char *)share + S_FUSEREP, m);
-      if (write(fuse_fd[i], message, m) < 0) { /* the caller was interrupted and no longer wants it */ }
+      /* Notices for the kernel can come before the reply. A write fails when the kernel forgot the file, or when the caller was interrupted. */
+      for (size_t at = 0, len; at < m; at += (len + 7) & ~7UL) { len = *(uint32_t *)(message + at); if (write(fuse_fd[i], message + at, len) < 0) { } }
     }
     if (q[IRQ].revents) {
       uint32_t c, on = 1; if (read(irq, &c, 4) != 4) die("irq");

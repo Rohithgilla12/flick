@@ -31,11 +31,18 @@ if mode=='aimed':
     for node in (0,2**63,2**64-1,99999): 
         for op in (1,3,4,5,14,27,10,35): e,b=call(op,node,struct.pack('<IIII',0,0,0,0)+z('x')*30); assert e!=0,(op,node)
     for h in (2**63,2**64-1,99999):
-        for op in (15,16,28,20): e,b=call(op,1,struct.pack('<QQIIII',h,0,64,0,0,0)); assert e!=0,(op,h)
+        for op in (15,16,28,44,20): e,b=call(op,1,struct.pack('<QQIIII',h,0,64,0,0,0)); assert e!=0,(op,h)
+    e,b=call(27,1,struct.pack('<II',0,0)); h=struct.unpack('<Q',b[:8])[0]
+    for node in (1,ld,ln,0,99999,2**64-1): e,b=call(44,node,struct.pack('<QQIIII',h,0,65536,0,0,0)); print('details of a listing under node',node,e,len(b))
+    e,b=call(44,1,struct.pack('<QQIIII',h,2**64-1,2**32-1,0,0,0)); print('listing from an absurd place',e,len(b))
+    e,b=call(1,2,z('secret'),which=2); print('lookup beside a shared file',e); assert e!=0
+    e,b=call(27,2,struct.pack('<II',0,0),which=2); print('list its folder',e); assert e!=0
+    e,b=call(35,2,struct.pack('<IIII',0x42,0o644,0,0)+z('made'),which=2); print('create beside it',e); assert e!=0
+    e,b=call(8,1,struct.pack('<IIII',0o010644,0,0,0)+z('pipe')); assert e==0; e,b=call(35,1,struct.pack('<IIII',0x41,0o644,0,0)+z('pipe')); print('create over a pipe that nobody reads',e); assert e!=0
     e,b=call(1,1,z('inside'),which=0); assert e==0; print('still answering')
 else:
-    R=random.Random(int(sys.argv[2])); ops=[1,2,3,4,5,6,8,9,10,11,12,13,14,15,16,17,18,20,26,27,28,29,35,42,45,99]; names=['inside','out','outdir','sub','..','../secret','x','y','/','.']
+    R=random.Random(int(sys.argv[2])); ops=[1,2,3,4,5,6,8,9,10,11,12,13,14,15,16,17,18,20,25,26,27,27,28,29,35,42,44,44,45,99]; names=['inside','out','outdir','sub','..','../secret','x','y','/','.']
     for i in range(20000):
         op=R.choice(ops); body=R.choice([b'',struct.pack('<Q',R.choice([0,1,2,3,4,5,6,2**64-1]))*R.randrange(0,12),R.randbytes(R.randrange(0,64)),struct.pack('<IIII',R.choice([0,1,2,0x42,0x241]),0o644,0,0),struct.pack('<IIQQIIII',0x1ff,0,0,0,0,0,0,0)+R.randbytes(48)])+z(R.choice(names))+z(R.choice(names))
-        call(op,R.choice([0,1,1,1,2,3,4,5,6,7,8,2**64-1]),body)
+        call(op,R.choice([0,1,1,1,2,3,4,5,6,7,8,2**64-1]),body,which=R.choice([0,0,0,2]))
     print('done')

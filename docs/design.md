@@ -1,6 +1,6 @@
 # flick: any arm64 Docker image, each command in its own Linux VM
 
-Date: 2026-12-30. Machine: Apple M2 Max, macOS 27.3. Code: this repository (about 5,300 lines with its tests: Blood for the Mac side, C for the guest, Python for the importer).
+Date: 2026-12-30. Machine: Apple M2 Max, macOS 27.3. Code: this repository (about 6,000 lines with its tests: Blood for the Mac side, C for the guest, Python for the importer).
 
 ```
 flick run -v "$PWD:/w" -w /w python:3.14-slim-trixie python3 app.py
@@ -69,6 +69,41 @@ A separate run after `exec` was added, whole process, all sides in random order,
 In the same run, launching `/usr/bin/true` took 2.9 ms. `run` and `run -d` did not slow down: `echo` 5.3 ms against 5.2 ms before (n=150), `run -d` 5.6 ms against 5.6 ms (n=40).
 
 Large amounts of data, two runs each: about 1,000 MB/s into a command (Docker about 690), 820 MB/s in and out again through `cat` (Docker about 295), and 235 MB/s out of `head` (Docker 235 to 290).
+
+### Big shared folders
+
+A test project with a 1 GB `node_modules`: 92,447 files and folders. Whole process, 1 CPU for flick and 12 for Docker, sides alternate, 5 rounds, outputs compared, load average 3 to 7. Median seconds:
+
+| `-v "$PWD:/w"` | Docker | flick 0.2.0 | Now |
+|---|---|---|---|
+| `ls -lR` | 2.80 | 0.99 | 0.49 |
+| `du -s` | 0.60 | 0.89 | 0.42 |
+| `find -size +100k` | 0.64 | 0.91 | 0.43 |
+| `find`, names only | 0.55 | 0.33 | 0.42 |
+| `grep -r` | 3.56 | 4.71 | 3.31 |
+| Read everything (`tar`) | 3.51 | 5.13 | 2.25 |
+| `npm ls --all` | 0.60 | 0.46 | 0.46 |
+| Load 15 large packages in Node | 0.63 | 0.53 | 0.51 |
+| `tsc` | 0.40 | 0.39 | 0.38 |
+| `eslint` | 0.37 | 0.15 | 0.14 |
+| `webpack` | 0.90 | 1.06 | 1.07 |
+| Unpack 15,268 files and folders | 2.95 | 2.78 | 2.90 |
+
+The first walk after macOS has forgotten the files, 3 rounds:
+
+| `-v "$PWD:/w"` | Docker | flick 0.2.0 | Now |
+|---|---|---|---|
+| `ls -lR` | 3.58 | 1.58 | 0.63 |
+| `find -size +100k` | 0.97 | 1.65 | 0.61 |
+| `find`, names only | 0.95 | 0.42 | 0.62 |
+| `grep -r` | 14.76 | 12.27 | 7.93 |
+| Read everything (`tar`) | 14.77 (4.92 to 17.23) | 15.66 | 6.39 |
+
+This second table was measured before the last two corrections of the checks below, which did not change the first one.
+
+What did not change: compilers, which mostly compute, and anything that creates files, because macOS itself takes about 120 us for each new file. `npm ci` of 820 packages (4 CPUs, 4 GB, 3 runs) took 20.6 to 33.2 s, against 32.5 to 35.5 s before and 30.3 to 41.8 s in Docker: too uneven to call.
+
+Run it with `python3 bench/folders.py PROJECT`, and add `--cold` for the second table.
 
 ### CI jobs
 
@@ -166,6 +201,40 @@ While a VM waits, its extra CPUs are stopped. When a command arrives, all clocks
 - When its client is killed, the command ends too. Docker leaves it running. `exec -d` starts one that stays.
 - A server can only end once every process in it has been cleaned up. So the session process never waits for its client while the command lives, and PID 1 takes over if a session process dies.
 
+**Step 10. Big shared folders: fewer questions, and answers prepared early.** Step 5 costs one message for each question. A `node_modules` with 92,000 files means 92,000 questions just to list it with sizes. Each took about 12 us: 7 for macOS to look, and 5 for the message.
+
+First, one answer carries a whole page of a folder:
+
+    before   guest ── "names in this folder?" ──> VM process
+             guest ── "details of a?" ──────────> VM process
+             guest ── "details of b?" ──────────> VM process      ... once for each file
+
+    now      guest ── "names in this folder?" ──> VM process ── one macOS call for all of them
+                   <══ names and all details ════
+
+Second, a small file's contents go along with the answer to its open:
+
+    before   open, read, read again for the end, close            5 messages
+    now      open <══ contents (up to 64 KB)                      2 messages
+
+Third, once a walk goes two folders deep, four helper threads work ahead of it:
+
+    guest ── folder 1 ──> VM process           helpers ──> folders 2, 3, 4 ... 17
+    guest ── folder 2 ──> VM process           (already read: checks it, and answers)
+
+- Gain: listing with details is about twice as fast as in 0.2.0, and so is reading everything.
+- Cost: a listing of names alone is about 0.1 s slower for 92,000 files, because the details come along.
+- Step 7 still holds. Only the first CPU's thread talks to the guest and touches the folder's state. A helper gets a copy of a name and a folder to look in, and what it finds is checked again before use.
+
+The difficult part is not speed but staying right when the Mac changes a file. The rule is that **a program that opens a file sees it as it is now**:
+
+    1. guest ── "open f" ──> VM process: is f still what the guest was last told?
+    2.   yes  <── "go on, and keep the contents you have"
+    3.   no   <── "forget the details, and look the name up again"
+         guest ── "look up f", "open f" ──> new size, new contents
+
+Without an open, the guest may use a file's details and its name for up to a second, as before.
+
 The guest's clock runs on a counter that stands still while the Mac sleeps. The VM process compares it with the Mac's clock every 5 seconds and has the guest set its clock again when they differ by more than 0.2 s. This also covers long normal commands.
 
 | Choice | Alternative | Why |
@@ -184,6 +253,12 @@ The guest's clock runs on a counter that stands still while the Mac sleeps. The 
 | `exec` over the relay, copied by the client | Hand the files over, as `run` does | A paused reader cannot freeze the server. Cost: one more copy |
 | End an `exec` command with its client | Leave it running, as Docker does | Timed-out commands do not pile up in a server. Cost: use `-d` for those that should stay |
 | One log with both streams marked | Plain text | `logs` can keep stdout and stderr apart, in order. Cost: read it with `flick logs`, not `tail` |
+| Better answers to the same messages | A virtio file device, as Docker's VMs have | It would make each message cheaper, but not fewer, and give a hostile guest a much larger program to attack. Still possible later |
+| Better answers to the same messages | Copy `node_modules` into the image | Fastest of all, but then the folder in the VM is not the one on the Mac |
+| Send the program back to look again after a change | Only tell the guest that its details are old | Linux appends at the size it remembers, so `echo x >> log` wrote over what the Mac had just added. Cost: two or three more messages, only for files that changed |
+| Ignore a listing's details once the guest has looked up something newer in that folder | Trust them for half a second | An old listing could bring back an old size, or a file that had been replaced |
+| Details at most half a second old from a helper or a listing | Always ask macOS again | Asking again is what made listings slow |
+| Reuse contents only on Apple's own file system (APFS) | On every disk | Others note changes too coarsely to tell two quick ones apart. Cost: shared folders on such disks are not faster to read again |
 | One VM for each command | Reuse VMs | Nothing leaks from one command to the next. Cost: the pool |
 
 ## Checks on the finished build
@@ -231,6 +306,28 @@ After adding `exec`, everything ran again on the new guest and VM program:
 | Postgres: `psql` and `pg_dump` through `exec` | 50,000 rows in and out |
 | Earlier suites: Docker comparison, servers, lifecycle, sizes, file operations, hostile guest, network, 4,000 commands | 68 of 68, 21 of 21, 20 of 20, 10 of 10, 12 of 12, 8 of 8, 14 of 14, 0 wrong |
 
+After making big shared folders fast, everything ran again. `tools/folders.py` is new, and the hostile guest now also attacks a single shared file:
+
+| Check | Result |
+|---|---|
+| 92,446 files and folders and 3,937 awkward ones: every detail and all contents, compared with the Mac | The same at 1 and 4 CPUs |
+| Files changed on the Mac at random moments while the guest reads the whole tree, then opened | 1,516,724 changes, 0 missed, at 1 and 4 CPUs |
+| The Mac and the guest taking turns: appending, renaming, replacing one of two names, rotating a log | 0 wrong at 1, 4, and 8 CPUs |
+| Files changed or replaced in the middle of a listing, and files that 8 processes open at once | 0 wrong at 1, 4, and 8 CPUs |
+| Random file operations | 24 of 24 runs the same at 1 CPU, 32 of 32 at 4 CPUs |
+| Hostile guest | Nothing outside the folder read or changed: 16 of 16 random runs at 1 CPU, 8 of 8 at 4 CPUs |
+| Servers, lifecycle, sizes, `exec`, 4,000 commands | 21 of 21, 23 of 23, 10 of 10, 16 of 16, 0 wrong |
+| Docker comparison | 66 of 66 the same. Two more could not run, because the registry refused Docker the image |
+| Network | 13 of 14. The 400 connections at once fail now and then, as they did in 0.2.0: each passed 33 of 40 alternating runs |
+
+Faults in 0.2.0 that these checks and a review found, now fixed:
+
+- **A hostile command could reach the whole folder around a single shared file**, as with `-v ~/.ssh/config:/x`, and change it unless the share was read-only.
+- Appending in the guest (`echo x >> log`) within a second of the Mac appending to the same file overwrote what the Mac had added.
+- After a change on the Mac, a program could read the old size or the old contents for up to a second.
+- A file with two names, or a log that the Mac rotated, could open as the old file.
+- Folders that had changed places, together with more than 2,000 others, ended the VM.
+
 Differences from `docker exec` that stay: new files get the usual rights (umask 022, where `docker exec` under OrbStack used 000), and flick's own errors, such as an unknown user, end with status 125 instead of 1.
 
 Lost signals are a race in Alpine's own shell, which also happens in Docker.
@@ -256,6 +353,11 @@ Bugs these checks found, now fixed: hard-linked files showed stale contents; Ctr
 - macOS runs at most 128 VMs at once, across all programs. Every image and size in use keeps up to 4 waiting. When there is no room, a first use can wait about 30 s.
 - The first use of an image downloads and prepares it. Alpine took 5.6 s. Tags are not refreshed until `flick pull`. Images fetched before `-d` was added need one `flick pull` before `stop` uses their own stop signal.
 - Inside a shared folder, the command has the Mac user's rights, even as root.
+- After a change on the Mac, a program that opens the file sees it at once. Details asked for without opening it, such as a size in `ls`, can be up to a second old.
+- A file that the Mac replaces more than a thousand times a second can, rarely, answer an open with "stale file handle": 20 of 285,000 opens in a test with about 1,700 replacements a second. 0.2.0 did this too, and also gave half-old contents.
+- If a Mac program changes a file through shared memory (`mmap`), the guest may not notice until macOS writes the change out. If both sides append to a file they keep open, they can overwrite each other.
+- A folder that is moved out of the shared folder while a command works in it stays reachable for that command, as on Linux.
+- `npm ci` of a large project needs more than the default 1 GB of memory, in this and earlier versions. Use `-m 4g`. Docker used up to 2.1 GB for the same install.
 - Not tested: the first run after a reboot, other Mac models, and other macOS versions. A snapshot may need `dev-refreeze.sh` after a macOS update.
 - Tested against a hostile guest, but not reviewed by a security specialist. Do not rely on it alone for truly hostile code.
 

@@ -1,0 +1,156 @@
+/// Reads ahead of a program that walks through a whole tree, on the Mac's other CPUs. macOS takes about 40 us to open and
+/// read a folder and 20 us to open a file, and much more when it has to go to the disk.
+///
+/// Only the first CPU's thread hands out work and takes results. A helper gets a copy of everything it needs, so it
+/// never touches a `Volume`. What it found is checked again before use.
+namespace flickvm;
+
+pub shareable extern service Helpers {
+    fn lock(at: u64) -> i32 = "pthread_mutex_lock"
+    fn unlock(at: u64) -> i32 = "pthread_mutex_unlock"
+    fn wait(cond: u64, mutex: u64) -> i32 = "pthread_cond_wait"
+    fn signal(cond: u64) -> i32 = "pthread_cond_signal"
+    fn mutex_init(at: u64, how: u64) -> i32 = "pthread_mutex_init"
+    fn cond_init(at: u64, how: u64) -> i32 = "pthread_cond_init"
+    fn openat(dir: i32, name: u64, flags: i32) -> i32 = "openat"
+    @c_symbol("flick_ahead") fn entry() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+/// The subfolders, or the files, of a folder that the guest has listed and may visit next. It is at number `at`, and the
+/// helpers were given those before `next`.
+pub struct Level { folder: u64, nodes: Vec<u64>, at: u64, next: u64, visits: u64 }
+
+/// How far the helpers go ahead in one level. Without a limit, a wide folder takes all jobs while the walk goes deep.
+const FOLDERS_AHEAD: u64 = 16
+const FILES_AHEAD: u64 = 32
+const HELPERS: u64 = 4
+/// The first jobs are for folders, the rest for files.
+const FOLDER_JOBS: u64 = 64
+const JOBS: u64 = 96
+const JOB_SIZE: u64 = 4096
+/// Details older than this, in ticks of 1/24 us, are asked for again.
+const TOO_OLD: u64 = 12000000
+
+/// The shared memory starts with a lock, a signal for the helpers, a signal for the first CPU, and a queue of job
+/// numbers. The jobs follow. A job's state changes only under the lock.
+const A_WORK: u64 = 64
+const A_DONE: u64 = 128
+const A_STATE: u64 = 24
+const A_HEAD: u64 = 25
+const A_TAIL: u64 = 26
+const A_ASK: u64 = 27
+const A_QUEUE: u64 = 64
+const QUEUE: u64 = 1024
+
+const J_STATE: u64 = 0
+const J_NODE: u64 = 1
+const J_PARENT: u64 = 2
+const J_FD: u64 = 3
+const J_MADE: u64 = 4
+const J_CHANGES: u64 = 5
+const J_BLOCKS: u64 = 6
+const J_ALL: u64 = 7
+/// Where a small file's contents go, or 0 when the job is for a folder.
+const J_DATA: u64 = 32
+const J_STAT: u64 = 64
+const J_NAME: u64 = 1024
+const J_BLOCK: u64 = 256
+const J_COUNT: u64 = 384
+/// Enough for about 70,000 files in one folder. The first CPU reads the rest of a larger one.
+const BLOCKS_MAX: u64 = 96
+
+const JOB_FREE: u64 = 0
+const JOB_QUEUED: u64 = 1
+const JOB_RUNNING: u64 = 2
+const JOB_READY: u64 = 3
+
+fn job_at(ahead: u64, i: u64) -> u64 { ahead + PAGE + i * JOB_SIZE }
+
+fn start_helpers(st: u64, ask: u64) -> u64 needs { Helpers, C, std.Unsafe } {
+    let data = PAGE + JOBS * JOB_SIZE
+    let a = fresh(data + (JOBS - FOLDER_JOBS) * SMALL_FILE)
+    for i in 0..JOBS {
+        poke(job_at(a, i), J_PARENT, NO_FD)
+        poke(job_at(a, i), J_FD, NO_FD)
+        if i >= FOLDER_JOBS { poke(job_at(a, i), J_DATA, a + data + (i - FOLDER_JOBS) * SMALL_FILE) }
+    }
+    let _ = Helpers.mutex_init(a, 0)
+    let _ = Helpers.cond_init(a + A_WORK, 0)
+    let _ = Helpers.cond_init(a + A_DONE, 0)
+    poke(a, A_STATE, st)
+    poke(a, A_ASK, ask)
+    for i in 0..HELPERS { if C.thread(a + 0x3000 + i * 8, 0, Helpers.entry(), a) != 0 { die("cannot start a thread") } }
+    a
+}
+
+/// Queues the jobs that were just filled in.
+fn hand_out(a: u64, jobs: Vec<u64>) needs { Helpers, std.Unsafe } {
+    if jobs.len() == 0 { return }
+    let _ = Helpers.lock(a)
+    for i in jobs {
+        // Full only when jobs were taken back faster than the helpers noticed. This one stays free, and the first CPU does it.
+        if peek(a, A_TAIL) - peek(a, A_HEAD) == QUEUE { break }
+        poke(job_at(a, i), J_STATE, JOB_QUEUED)
+        poke(a, A_QUEUE + peek(a, A_TAIL) % QUEUE, i)
+        poke(a, A_TAIL, peek(a, A_TAIL) + 1)
+        let _ = Helpers.signal(a + A_WORK)
+    }
+    let _ = Helpers.unlock(a)
+}
+
+/// Waits for a job that a helper has begun, and takes back one that none has. Answers whether there is a result.
+fn settle(a: u64, job: u64) -> bool needs { Helpers, std.Unsafe } {
+    let _ = Helpers.lock(a)
+    while peek(job, J_STATE) == JOB_RUNNING { let _ = Helpers.wait(a + A_DONE, a) }
+    let ready = peek(job, J_STATE) == JOB_READY
+    poke(job, J_STATE, JOB_FREE)
+    let _ = Helpers.unlock(a)
+    ready
+}
+
+priv fn read_folder(a: u64, job: u64) needs { Helpers, Files, C, std.Unsafe } {
+    let fd = Helpers.openat(peek(job, J_PARENT).to_i32(), job + J_NAME, FOLDER_FLAGS)
+    poke(job, J_ALL, 0)
+    poke(job, J_MADE, C.ticks())
+    if fd >= 0 && Files.fstat(fd, job + J_STAT) == 0 {
+        for i in 0..BLOCKS_MAX {
+            if i > 0 { poke(job, J_BLOCK + i, fresh(LIST_BLOCK)); poke(job, J_BLOCKS, i + 1) }
+            let n = Files.getattrlistbulk(fd, peek(a, A_ASK), peek(job, J_BLOCK + i), LIST_BLOCK, 0)
+            poke(job, J_COUNT + i, if n > 0 { n.to_u64() } else { 0 })
+            if n <= 0 { poke(job, J_ALL, if n == 0 { 1 } else { 0 }); break }
+        }
+    }
+    poke(job, J_FD, if fd < 0 { NO_FD } else { fd.to_u64() })
+}
+
+priv fn read_file(job: u64) needs { Helpers, Files, std.Unsafe } {
+    let fd = Helpers.openat(peek(job, J_PARENT).to_i32(), job + J_NAME, OPEN_FLAGS)
+    let good = fd >= 0 && Files.fstat(fd, job + J_STAT) == 0
+    let size = if good { peek(job + J_STAT, 12) } else { 0 }
+    poke(job, J_ALL, if good && size <= SMALL_FILE && Files.pread(fd, peek(job, J_DATA), size, 0) == size.to_i64() { 1 } else { 0 })
+    poke(job, J_FD, if fd < 0 { NO_FD } else { fd.to_u64() })
+}
+
+priv fn help(a: u64) needs { Helpers, Files, C, std.Unsafe } {
+    prefer(peek(a, A_STATE), C.this_thread())
+    let _ = Helpers.lock(a)
+    while true {
+        while peek(a, A_HEAD) == peek(a, A_TAIL) { let _ = Helpers.wait(a + A_WORK, a) }
+        let job = job_at(a, peek(a, A_QUEUE + peek(a, A_HEAD) % QUEUE))
+        poke(a, A_HEAD, peek(a, A_HEAD) + 1)
+        // Taken back, and perhaps already used for something else.
+        if peek(job, J_STATE) != JOB_QUEUED { continue }
+        poke(job, J_STATE, JOB_RUNNING)
+        let _ = Helpers.unlock(a)
+        if peek(job, J_DATA) == 0 { read_folder(a, job) } else { read_file(job) }
+        let _ = Helpers.lock(a)
+        poke(job, J_STATE, JOB_READY)
+        let _ = Helpers.signal(a + A_DONE)
+    }
+}
+
+@c_fn("flick_ahead")
+pub fn flick_ahead(a: u64) -> u64 {
+    provide { std.Unsafe } { provide { Helpers, Files, C } { help(a) } }
+    0
+}

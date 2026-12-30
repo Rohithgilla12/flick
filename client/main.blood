@@ -2,7 +2,7 @@
 /// passes on the exit status. It never loads Apple's framework, which takes 1 ms.
 namespace flick;
 
-const VERSION: str = "0.2.0"
+const VERSION: str = "0.3.0"
 
 const USAGE: str = "usage:
   flick run [options] IMAGE [COMMAND...]   run one command in its own fresh VM

@@ -54,6 +54,22 @@ Apple M2 Max, 12 cores, macOS 27.3. "Docker" is Docker Engine 29.8.2 in OrbStack
 
 macOS itself needs 2.9 ms to launch any program at all.
 
+### Big projects
+
+A shared folder (`-v "$PWD:/w"`) with a `node_modules` of 92,447 files and folders:
+
+| | flick | Docker | |
+|---|---|---|---|
+| `ls -lR` | 0.49 s | 2.80 s | **5.7x** |
+| Read every file (`tar`) | 2.25 s | 3.51 s | **1.6x** |
+| `find -size +100k` | 0.43 s | 0.64 s | **1.5x** |
+| `du -s` | 0.42 s | 0.60 s | **1.4x** |
+| `grep -r` | 3.31 s | 3.56 s | 1.1x |
+| `tsc` | 0.38 s | 0.40 s | the same |
+| `webpack` | 1.07 s | 0.90 s | 0.8x |
+
+Medians of 5 runs, with 1 CPU for flick and 12 for Docker. Run it yourself with `python3 bench/folders.py PROJECT`. A large `npm ci` needs more than the default 1 GB of memory: use `-m 4g`.
+
 ### CI jobs
 
 flick removes the waiting around the work, and not the work itself. So the gain depends on how long your steps are.

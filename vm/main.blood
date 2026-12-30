@@ -254,7 +254,7 @@ priv fn queued(st: u64) -> bool needs { C, std.Unsafe } {
 }
 
 /// Blocks until a command arrives, and leaves it in shared memory.
-priv fn next_request(st: u64, mode: Mode) needs { Hv, Net, Files, C, std.Unsafe } {
+priv fn next_request(st: u64, mode: Mode) needs { Hv, Net, Files, Helpers, C, std.Unsafe } {
     let req = peek(st, T_SHARE) + S_REQ
     match mode {
         .Once(request) => {
@@ -337,7 +337,7 @@ priv fn finish(st: u64, code: u64) needs { C, std.Unsafe } {
     C.exit(0)
 }
 
-priv fn on_write(st: u64, mut volumes: Vec<Volume>, cpu: Cpu, mem: u64, ram: u64, mode: Mode, reg: u64, v: u64) needs { Hv, Net, Files, C, std.Unsafe } {
+priv fn on_write(st: u64, mut volumes: Vec<Volume>, cpu: Cpu, mem: u64, ram: u64, mode: Mode, reg: u64, v: u64) needs { Hv, Net, Files, Helpers, C, std.Unsafe } {
     let share = peek(st, T_SHARE)
     if reg == R_OUT {
         let to = v >> 32
@@ -366,7 +366,7 @@ priv fn on_write(st: u64, mut volumes: Vec<Volume>, cpu: Cpu, mem: u64, ram: u64
     } else { die("the guest wrote to an unknown register ($reg)") }
 }
 
-priv fn on_read(st: u64, mut volumes: Vec<Volume>, mut sockets: Sockets, cpu: Cpu, mode: Mode, reg: u64) -> u64 needs { Hv, Net, Files, C, std.Unsafe } {
+priv fn on_read(st: u64, mut volumes: Vec<Volume>, mut sockets: Sockets, cpu: Cpu, mode: Mode, reg: u64) -> u64 needs { Hv, Net, Files, Helpers, C, std.Unsafe } {
     if reg == R_WAIT {
         let before: u64 = 0
         ck("reading the clock", Hv.get_offset(cpu.id, mut before))
@@ -403,7 +403,7 @@ priv fn on_read(st: u64, mut volumes: Vec<Volume>, mut sockets: Sockets, cpu: Cp
 }
 
 /// Runs the first CPU and answers the guest's device accesses. Ends through `finish`, `save`, or `die`.
-priv fn run(st: u64, cpu: Cpu, mem: u64, ram: u64, mode: Mode) needs { Hv, Net, Files, C, std.Unsafe } {
+priv fn run(st: u64, cpu: Cpu, mem: u64, ram: u64, mode: Mode) needs { Hv, Net, Files, Helpers, C, std.Unsafe } {
     let id = cpu.id
     let volumes: Vec<Volume> = []
     let sockets = no_sockets()
@@ -433,7 +433,7 @@ priv fn run(st: u64, cpu: Cpu, mem: u64, ram: u64, mode: Mode) needs { Hv, Net, 
 }
 
 /// Starts the pump thread and answers the shared state page.
-priv fn state(mem: u64, lifeline: u64, head: u64, cpus: u64) -> u64 needs { Hv, Net, Files, C, std.Unsafe } {
+priv fn state(mem: u64, lifeline: u64, head: u64, cpus: u64) -> u64 needs { Hv, Net, Files, Helpers, C, std.Unsafe } {
     let st = fresh(PAGE)
     poke(st, T_SHARE, mem + SHARE - RAM)
     poke(st, T_CONN, NO_FD)
@@ -488,7 +488,7 @@ priv fn fill_cpus(at: u64, len: u64, cpus: u64) needs { C, std.Unsafe } {
 }
 
 /// Boots `kernel` with the image in `dir` and saves it at the point where it is ready for a command.
-priv fn freeze(dir: str, to: str, kernel: str, guest: str, cpus: u64, ram: u64) needs { Hv, Net, Files, C, std.Unsafe } {
+priv fn freeze(dir: str, to: str, kernel: str, guest: str, cpus: u64, ram: u64) needs { Hv, Net, Files, Helpers, C, std.Unsafe } {
     let mem = fresh(ram)
     let (image, image_size) = map_image(dir)
     let _ = load(kernel, mem)
@@ -516,7 +516,7 @@ priv fn freeze(dir: str, to: str, kernel: str, guest: str, cpus: u64, ram: u64) 
 }
 
 /// Wakes one copy of the snapshot `snap`. The image it belongs to is in the same folder.
-priv fn wake(snap: str, mode: Mode, lifeline: u64) needs { Hv, Net, Files, C, std.Unsafe } {
+priv fn wake(snap: str, mode: Mode, lifeline: u64) needs { Hv, Net, Files, Helpers, C, std.Unsafe } {
     let fd = open_file(snap)
     let head = C.mmap(0, HEAD, 1, 2, fd, 0)
     if head == 0xffffffffffffffff || peek(head, 0) != MAGIC { die("$snap is not a snapshot from this version") }
@@ -651,8 +651,8 @@ pub fn main() {
     let a = provide { std.sys.Host } { std.os.args() }
     provide { std.Unsafe } {
         // Keeps the threads' entry points in the program: only C refers to them.
-        if false { let _ = flick_pump(0); let _ = flick_watch(0); let _ = flick_cpu(0) }
-        provide { Hv, Net, Files, C } {
+        if false { let _ = flick_pump(0); let _ = flick_watch(0); let _ = flick_cpu(0); let _ = flick_ahead(0) }
+        provide { Hv, Net, Files, Helpers, C } {
             if a.len() == 7 && a[0] == "freeze" {
                 let cpus = std.num.parse_u64(a[5]) ?? 0
                 if cpus == 0 || cpus > CPUS_MAX { die("a VM has 1 to $CPUS_MAX CPUs") }
