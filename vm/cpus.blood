@@ -1,0 +1,175 @@
+/// The CPUs after the first, each on its own thread. They only run guest code. Every device belongs to the
+/// first CPU, so files, sockets, and the request are never touched by two threads, whatever the guest does.
+///
+/// While a copy waits for a command, these CPUs are stopped, so that the guest's clock can be moved
+/// forward for all of them at once when the command arrives.
+namespace flickvm;
+
+/// One page of 64-bit words for each CPU. The first is unused.
+const P_STATE: u64 = 0
+const P_INDEX: u64 = 1
+const P_GO_R: u64 = 2
+const P_GO_W: u64 = 3
+const P_ID: u64 = 4
+const P_ENTRY: u64 = 5
+const P_CONTEXT: u64 = 6
+const P_STARTED: u64 = 7
+
+const T_CPUS: u64 = 17
+const T_COUNT: u64 = 18
+/// The snapshot header: complete when waking, blank when booting.
+const T_HEAD: u64 = 19
+const T_OFFSET: u64 = 20
+const T_DONE_R: u64 = 21
+const T_DONE_W: u64 = 22
+const T_STOP: u64 = 23
+const RUN: u64 = 0
+const HOLD: u64 = 1
+const SAVE: u64 = 2
+
+const NOT_SUPPORTED: u64 = 0xffffffffffffffff
+const ALREADY_ON: u64 = 0xfffffffffffffffc
+const INVALID: u64 = 0xfffffffffffffffe
+
+priv fn page_of(st: u64, i: u64) -> u64 needs { std.Unsafe } { peek(st, T_CPUS) + i * PAGE }
+priv fn waking(st: u64) -> bool needs { std.Unsafe } { peek(peek(st, T_HEAD), 0) == MAGIC }
+
+/// Says "done" to the first CPU's thread and waits for its "go".
+priv fn report(me: u64) needs { C, std.Unsafe } {
+    let _ = C.write(peek(peek(me, P_STATE), T_DONE_W).to_i32(), me, 1)
+    let _ = C.read(peek(me, P_GO_R).to_i32(), me + 0x400, 1)
+}
+
+priv fn extra_cpu(me: u64) needs { Hv, C, std.Unsafe } {
+    let st = peek(me, P_STATE)
+    let i = peek(me, P_INDEX)
+    let _ = C.qos(0x21, 0)
+    let cpu = new_cpu(i)
+    poke(me, P_ID, cpu.id)
+    report(me)
+    if waking(st) {
+        restore_cpu(peek(st, T_HEAD), i, cpu.id, peek(st, T_OFFSET))
+        report(me)
+    } else {
+        report(me)
+        let _ = Hv.set_reg(cpu.id, PC, peek(me, P_ENTRY))
+        let _ = Hv.set_reg(cpu.id, CPSR, 0x3c5)
+        let _ = Hv.set_reg(cpu.id, 0, peek(me, P_CONTEXT))
+        ck("setting the clock", Hv.set_offset(cpu.id, peek(st, T_OFFSET)))
+    }
+    while true {
+        ck("running a CPU", Hv.run(cpu.id))
+        let reason = peek32(cpu.exit)
+        if reason == 0 {
+            if peek(st, T_STOP) == RUN { continue }
+            if peek(st, T_STOP) == SAVE { save_cpu(peek(st, T_HEAD), i, cpu.id) }
+            report(me)
+            ck("setting the clock", Hv.set_offset(cpu.id, peek(st, T_OFFSET)))
+            continue
+        }
+        if reason != 1 { die("a CPU stopped for an unknown reason ($reason)") }
+        if (peek(cpu.exit, 1) >> 26) == 0x24 { die("the guest used a device from the wrong CPU") }
+        plain_exit(st, cpu)
+    }
+}
+
+@c_fn("flick_cpu")
+pub fn flick_cpu(me: u64) -> u64 {
+    provide { std.Unsafe } { provide { Hv, C } { extra_cpu(me) } }
+    0
+}
+
+/// Waits until `n` CPUs have said "done".
+priv fn wait_for(st: u64, n: u64) needs { C, std.Unsafe } {
+    let left = n
+    while left > 0 {
+        let got = C.read(peek(st, T_DONE_R).to_i32(), st + T_BYTE + 80, left)
+        if got > 0 { left -= got.to_u64() }
+    }
+}
+
+priv fn go(st: u64) needs { C, std.Unsafe } {
+    for i in 1..peek(st, T_COUNT) { let _ = C.write(peek(page_of(st, i), P_GO_W).to_i32(), st, 1) }
+}
+
+/// Creates CPUs 1 and up, and returns once all of them are ready to run. One is created after the other,
+/// because macOS places their interrupt registers in the order of creation, and the guest remembers where.
+fn start_cpus(st: u64) needs { C, std.Unsafe } {
+    let count = peek(st, T_COUNT)
+    if count == 1 { return }
+    poke(st, T_CPUS, fresh(count * PAGE))
+    let (r, w) = pipe_pair()
+    poke(st, T_DONE_R, r.to_u64())
+    poke(st, T_DONE_W, w.to_u64())
+    for i in 1..count {
+        let me = page_of(st, i)
+        let (go_r, go_w) = pipe_pair()
+        poke(me, P_STATE, st)
+        poke(me, P_INDEX, i)
+        poke(me, P_GO_R, go_r.to_u64())
+        poke(me, P_GO_W, go_w.to_u64())
+        if C.thread(me + 0x800, 0, C.cpu_entry(), me) != 0 { die("cannot start a thread") }
+        wait_for(st, 1)
+    }
+    go(st)
+    wait_for(st, count - 1)
+}
+
+/// Stops every CPU but the calling first one. With SAVE each also records itself in the header.
+fn stop_cpus(st: u64, how: u64) needs { Hv, C, std.Unsafe } {
+    let count = peek(st, T_COUNT)
+    if count == 1 { return }
+    poke(st, T_STOP, how)
+    for i in 1..count {
+        if !waking(st) && peek(page_of(st, i), P_STARTED) == 0 { die("the guest did not start CPU $i") }
+        let id = peek(page_of(st, i), P_ID)
+        ck("stopping a CPU", Hv.interrupt(mut id, 1))
+    }
+    wait_for(st, count - 1)
+}
+
+/// Lets them run again, with their clocks at `T_OFFSET`.
+fn release_cpus(st: u64) needs { C, std.Unsafe } {
+    poke(st, T_STOP, RUN)
+    go(st)
+}
+
+/// The booting guest asks for CPU `target` to start at `entry`. A woken guest has all of its CPUs already.
+priv fn power_on(st: u64, target: u64, entry: u64, context: u64) -> u64 needs { C, std.Unsafe } {
+    if target == 0 || target >= peek(st, T_COUNT) { return INVALID }
+    let me = page_of(st, target)
+    if waking(st) || peek(me, P_STARTED) == 1 { return ALREADY_ON }
+    poke(me, P_STARTED, 1)
+    poke(me, P_ENTRY, entry)
+    poke(me, P_CONTEXT, context)
+    let _ = C.write(peek(me, P_GO_W).to_i32(), st, 1)
+    0
+}
+
+/// Handles the stops that any CPU can make and that involve no device.
+fn plain_exit(st: u64, cpu: Cpu) needs { Hv, C, std.Unsafe } {
+    let id = cpu.id
+    let esr = peek(cpu.exit, 1)
+    let class = esr >> 26
+    let pc: u64 = 0
+    let _ = Hv.get_reg(id, PC, mut pc)
+    if class == 0x16 {
+        let x: Vec<u64> = [0, 0, 0, 0]
+        for r in 0..4 {
+            let v: u64 = 0
+            let _ = Hv.get_reg(id, r.to_u32(), mut v)
+            x[r] = v
+        }
+        let call = x[0] & 0xffffffff
+        if call == 0x84000008 || call == 0x84000009 { die("the guest shut down") }
+        let _ = Hv.set_reg(id, 0, if call == 0x84000000 { 0x10001 } else if call == 0x84000006 { 2 } else if call == 0xc4000003 { power_on(st, x[1], x[2], x[3]) } else { NOT_SUPPORTED })
+    } else if class == 0x18 {
+        let reg = ((esr >> 5) & 31).to_u32()
+        if (esr & 1) != 0 && reg != 31 { let _ = Hv.set_reg(id, reg, 0) }
+        let _ = Hv.set_reg(id, PC, pc + 4)
+    } else if class == 1 {
+        let _ = Hv.set_reg(id, PC, pc + 4)
+    } else {
+        die("the guest stopped (esr ${std.text.fmt_hex_u64(esr, 1)}, pc ${std.text.fmt_hex_u64(pc, 1)}, address ${std.text.fmt_hex_u64(peek(cpu.exit, 2), 1)})")
+    }
+}

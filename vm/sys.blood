@@ -1,0 +1,120 @@
+/// The C calls the VM program makes, and the small helpers around them.
+namespace flickvm;
+
+pub shareable extern service C {
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open"
+    fn creat(path: std.ffi.CStr, mode: u16) -> i32 = "creat"
+    fn unlink(path: std.ffi.CStr) -> i32 = "unlink"
+    fn read(fd: i32, buf: u64, n: u64) -> i64 = "read"
+    fn write(fd: i32, buf: u64, n: u64) -> i64 = "write"
+    fn pwrite(fd: i32, buf: u64, n: u64, at: i64) -> i64 = "pwrite"
+    fn pwritev(fd: i32, parts: u64, n: i32, at: i64) -> i64 = "pwritev"
+    fn ftruncate(fd: i32, n: i64) -> i32 = "ftruncate"
+    fn lseek(fd: i32, at: i64, from: i32) -> i64 = "lseek"
+    fn print(fd: i32, bytes: [u8]) -> i64 = "write"
+    fn close(fd: i32) -> i32 = "close"
+    fn dup2(from: i32, to: i32) -> i32 = "dup2"
+    fn pipe(ends: u64) -> i32 = "pipe"
+    fn poll(fds: u64, n: u32, ms: i32) -> i32 = "poll"
+    fn poll_one(mut slot: u64, n: u32, ms: i32) -> i32 = "poll"
+    fn accept(fd: i32, addr: u64, len: u64) -> i32 = "accept"
+    fn recvmsg(fd: i32, msg: u64, flags: i32) -> i64 = "recvmsg"
+    fn ioctl(fd: i32, request: u64, ...arg: u64) -> i32 = "ioctl"
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl"
+    fn signal(sig: i32, handler: u64) -> u64 = "signal"
+    fn waitpid(pid: i32, status: u64, flags: i32) -> i32 = "waitpid"
+    fn getpid() -> i32 = "getpid"
+    fn usleep(us: u32) -> i32 = "usleep"
+    fn spawn(pid: u64, path: std.ffi.CStr, actions: u64, attr: u64, argv: u64, envp: u64) -> i32 = "posix_spawn"
+    fn attr_init(attr: u64) -> i32 = "posix_spawnattr_init"
+    fn attr_flags(attr: u64, flags: i16) -> i32 = "posix_spawnattr_setflags"
+    fn acts_init(acts: u64) -> i32 = "posix_spawn_file_actions_init"
+    fn acts_dup2(acts: u64, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
+    fn environ() -> u64 = "_NSGetEnviron"
+    fn thread(id: u64, attr: u64, start: std.ffi.CFn<fn(u64) -> u64>, arg: u64) -> i32 = "pthread_create"
+    fn qos(class: u32, rel: i32) -> i32 = "pthread_set_qos_class_self_np"
+    fn this_thread() -> u32 = "mach_thread_self"
+    fn schedule(thread: u32, policy: u32, at: u64, n: u32) -> i32 = "thread_policy_set"
+    fn ticks() -> u64 = "mach_absolute_time"
+    fn wall_ns(clock: u32) -> u64 = "clock_gettime_nsec_np"
+    fn random(out: u64, n: u64) = "arc4random_buf"
+    fn mincore(at: u64, n: u64, out: u64) -> i32 = "mincore"
+    fn memset(at: u64, byte: i32, n: u64) -> u64 = "memset"
+    fn memcpy(to: u64, from: u64, n: u64) -> u64 = "memcpy"
+    fn errno() -> u64 = "__error"
+    fn exit(code: i32) = "_exit"
+    @c_symbol("flick_cpu") fn cpu_entry() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("flick_pump") fn pump_entry() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+const PAGE: u64 = 0x4000
+const NOT_MAPPED: u64 = 0xffffffffffffffff
+
+fn say(s: str) needs { C, std.Unsafe } { let _ = C.print(2, s) }
+
+fn die(what: str) needs { C, std.Unsafe } {
+    say("flick: $what\n")
+    C.exit(125)
+}
+
+fn peek(base: u64, i: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(base + i * 8).read() }
+fn poke(base: u64, i: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(base + i * 8).write(v) }
+fn peek32(at: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(at).read() }
+fn poke32(at: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(at).write(v) }
+fn peek8(at: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(at).read() }
+fn poke8(at: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(at).write(v) }
+fn last_error() -> i32 needs { C, std.Unsafe } { std.ffi.Ptr.from_raw<i32>(C.errno()).read() }
+
+/// Zeroed private memory.
+fn fresh(n: u64) -> u64 needs { C, std.Unsafe } {
+    let at = C.mmap(0, n, 3, 0x1002, -1, 0)
+    if at == 0xffffffffffffffff { die("out of memory") }
+    at
+}
+
+fn open_file(path: str) -> i32 needs { C, std.Unsafe } {
+    let fd = provide { std.mem.Arena } { C.open(std.ffi.CStr.from_str(path) ?? c"", 0x1000000) }
+    if fd < 0 { die("cannot open $path") }
+    fd
+}
+
+/// Reads a whole file to `at`; answers its length.
+fn load(path: str, at: u64) -> u64 needs { C, std.Unsafe } {
+    let fd = open_file(path)
+    let n: u64 = 0
+    while true {
+        let r = C.read(fd, at + n, 0x4000000)
+        if r <= 0 { break }
+        n += r.to_u64()
+    }
+    let _ = C.close(fd)
+    n
+}
+
+/// Writes everything, waiting when the other side is a non-blocking pipe that is full. False once nobody reads it.
+fn write_all(fd: i32, at: u64, n: u64) -> bool needs { C, std.Unsafe } {
+    let done: u64 = 0
+    while done < n {
+        let r = C.write(fd, at + done, n - done)
+        if r > 0 { done += r.to_u64(); continue }
+        let e = last_error()
+        if e == 35 {
+            let p: u64 = fd.to_u64() | (4 << 32)
+            let _ = C.poll_one(mut p, 1, -1)
+        } else if e != 4 { return false }
+    }
+    true
+}
+
+fn pipe_pair() -> (i32, i32) needs { C, std.Unsafe } {
+    let ends = fresh(PAGE)
+    if C.pipe(ends) != 0 { die("cannot make a pipe") }
+    (peek32(ends).to_i32(), peek32(ends + 4).to_i32())
+}
+
+fn poll_slot(at: u64, i: u64, fd: i32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<i32>(at + i * 8).write(fd)
+    poke32(at + i * 8 + 4, 1)
+}
+fn poll_ready(at: u64, i: u64) -> bool needs { std.Unsafe } { (peek32(at + i * 8 + 4) >> 16) != 0 }

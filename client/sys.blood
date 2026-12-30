@@ -1,0 +1,147 @@
+/// The C calls the client makes, and the small helpers around them.
+namespace flick;
+
+pub shareable extern service C {
+    fn sysconf(name: i32) -> i64 = "sysconf"
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "open"
+    fn pread(fd: i32, buf: u64, n: u64, at: i64) -> i64 = "pread"
+    fn munmap(at: u64, n: u64) -> i32 = "munmap"
+    fn memmove(to: u64, from: u64, n: u64) -> u64 = "memmove"
+    fn chdir(path: std.ffi.CStr) -> i32 = "chdir"
+    fn rmdir(path: std.ffi.CStr) -> i32 = "rmdir"
+    fn wall_ns(clock: u32) -> u64 = "clock_gettime_nsec_np"
+    fn read(fd: i32, buf: u64, n: u64) -> i64 = "read"
+    fn write(fd: i32, buf: u64, n: u64) -> i64 = "write"
+    fn print(fd: i32, bytes: [u8]) -> i64 = "write"
+    fn write_word(fd: i32, mut word: u64, n: u64) -> i64 = "write"
+    fn close(fd: i32) -> i32 = "close"
+    fn dup2(from: i32, to: i32) -> i32 = "dup2"
+    fn poll(fds: u64, n: u32, ms: i32) -> i32 = "poll"
+    fn poll_one(mut slot: u64, n: u32, ms: i32) -> i32 = "poll"
+    fn socket(family: i32, kind: i32, proto: i32) -> i32 = "socket"
+    fn connect(fd: i32, addr: u64, len: u32) -> i32 = "connect"
+    fn bind(fd: i32, addr: u64, len: u32) -> i32 = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 = "listen"
+    fn sendmsg(fd: i32, msg: u64, flags: i32) -> i64 = "sendmsg"
+    fn signal(sig: i32, handler: std.ffi.CFn<fn(i32) -> ()>) -> u64 = "signal"
+    fn signal_plain(sig: i32, action: u64) -> u64 = "signal"
+    fn signal_mask(how: i32, mut set: u32, old: u64) -> i32 = "sigprocmask"
+    fn setsockopt(fd: i32, level: i32, option: i32, at: u64, n: u32) -> i32 = "setsockopt"
+    fn ioctl(fd: i32, request: u64, ...arg: u64) -> i32 = "ioctl"
+    fn pipe(ends: u64) -> i32 = "pipe"
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
+    fn getpid() -> i32 = "getpid"
+    fn getuid() -> u32 = "getuid"
+    fn pidpath(pid: i32, buf: u64, n: u32) -> i32 = "proc_pidpath"
+    fn mkdir(path: std.ffi.CStr, mode: u16) -> i32 = "mkdir"
+    fn lstat(path: std.ffi.CStr, out: u64) -> i32 = "lstat"
+    fn stat(path: std.ffi.CStr, out: u64) -> i32 = "stat"
+    fn unlink(path: std.ffi.CStr) -> i32 = "unlink"
+    fn rename(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 = "rename"
+    fn flock(fd: i32, how: i32) -> i32 = "flock"
+    fn isatty(fd: i32) -> i32 = "isatty"
+    fn tcgetattr(fd: i32, out: u64) -> i32 = "tcgetattr"
+    fn tcsetattr(fd: i32, how: i32, t: u64) -> i32 = "tcsetattr"
+    fn cfmakeraw(t: u64) = "cfmakeraw"
+    fn waitpid(pid: i32, status: u64, flags: i32) -> i32 = "waitpid"
+    fn usleep(us: u32) -> i32 = "usleep"
+    fn opendir(path: std.ffi.CStr) -> u64 = "opendir"
+    fn readdir(dir: u64) -> u64 = "readdir"
+    fn spawn(pid: u64, path: std.ffi.CStr, actions: u64, attr: u64, argv: u64, envp: u64) -> i32 = "posix_spawnp"
+    fn attr_init(attr: u64) -> i32 = "posix_spawnattr_init"
+    fn attr_flags(attr: u64, flags: i16) -> i32 = "posix_spawnattr_setflags"
+    fn acts_init(acts: u64) -> i32 = "posix_spawn_file_actions_init"
+    fn acts_dup2(acts: u64, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
+    fn environ() -> u64 = "_NSGetEnviron"
+    fn copy_in(to: u64, from: [u8]) -> u64 = "memcpy"
+    fn strlen(at: u64) -> u64 = "strlen"
+    fn realpath(path: std.ffi.CStr, out: u64) -> u64 = "realpath"
+    fn errno() -> u64 = "__error"
+    fn exit(code: i32) = "_exit"
+    @c_symbol("flick_on_signal") fn on_signal() -> std.ffi.CFn<fn(i32) -> ()>
+    @c_symbol("flick_on_exec_signal") fn on_exec_signal() -> std.ffi.CFn<fn(i32) -> ()>
+}
+
+fn say(s: str) needs { C, std.Unsafe } { let _ = C.print(2, s) }
+
+fn die(what: str) needs { C, std.Unsafe } {
+    say("flick: $what\n")
+    C.exit(125)
+}
+
+fn peek(base: u64, i: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(base + i * 8).read() }
+fn poke(base: u64, i: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(base + i * 8).write(v) }
+fn peek32(at: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(at).read() }
+fn poke32(at: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(at).write(v) }
+fn peek8(at: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(at).read() }
+fn poke8(at: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(at).write(v) }
+
+fn poll_slot(at: u64, i: u64, fd: i32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<i32>(at + i * 8).write(fd)
+    poke32(at + i * 8 + 4, 1)
+}
+fn poll_ready(at: u64, i: u64) -> bool needs { std.Unsafe } { (peek32(at + i * 8 + 4) >> 16) != 0 }
+
+/// Whether the last call failed only because it was interrupted or would have to wait.
+fn again() -> bool needs { C, std.Unsafe } {
+    let e = peek32(C.errno())
+    e == 4 || e == 35
+}
+
+/// Writes everything, waiting as long as it takes. False once nobody reads it.
+fn write_out(fd: i32, at: u64, n: u64) -> bool needs { C, std.Unsafe } {
+    let done: u64 = 0
+    while done < n {
+        let r = C.write(fd, at + done, n - done)
+        if r > 0 { done += r.to_u64(); continue }
+        if r == 0 || !again() { return false }
+        let p: u64 = fd.to_u64() | (4 << 32)
+        let _ = C.poll_one(mut p, 1, -1)
+    }
+    true
+}
+
+/// Zeroed private memory.
+fn fresh(n: u64) -> u64 needs { C, std.Unsafe } {
+    let at = C.mmap(0, n, 3, 0x1002, -1, 0)
+    if at == 0xffffffffffffffff { die("out of memory") }
+    at
+}
+
+fn text_at(at: u64) -> str needs { C, std.Unsafe } {
+    let out: Vec<u8> = []
+    for i in 0..C.strlen(at) { out.push(peek8(at + i)) }
+    std.bytes.to_str(out) ?? ""
+}
+
+/// The file's mode bits, or nothing when it does not exist.
+fn mode_of(path: str) -> Option<u32> needs { C, std.Unsafe } {
+    let st = fresh(0x4000)
+    let r = provide { std.mem.Arena } { C.stat(std.ffi.CStr.from_str(path) ?? c"", st) }
+    if r != 0 { return .None }
+    .Some(peek32(st + 4) & 0xffff)
+}
+
+/// Starts a program. `fds` lists what it gets as descriptors 0, 1, 2, and up; nothing else is passed on.
+fn start(args: Vec<str>, fds: Vec<i32>, detached: bool) -> i32 needs { C, std.Unsafe } {
+    let m = fresh(0x4000)
+    let _ = C.attr_init(m)
+    let _ = C.attr_flags(m, if detached { 0x4400 } else { 0x4000 })
+    let _ = C.acts_init(m + 8)
+    // First above every target number, then down, so that no copy overwrites a later source.
+    for i in 0..fds.len() { let _ = C.acts_dup2(m + 8, fds[i], 100 + i.to_i32()) }
+    for i in 0..fds.len() { let _ = C.acts_dup2(m + 8, 100 + i.to_i32(), i.to_i32()) }
+    let r = provide { std.mem.Arena } {
+        for i in 0..args.len() { poke(m, 16 + i, (std.ffi.CStr.from_str(args[i]) ?? c"").as_ptr()) }
+        C.spawn(m + 128 * 8, std.ffi.CStr.from_str(args[0]) ?? c"", m + 8, m, m + 128, peek(C.environ(), 0))
+    }
+    if r != 0 { die("cannot start ${args[0]} (error $r)") }
+    peek32(m + 128 * 8).to_i32()
+}
+
+fn finish_ok(pid: i32) -> bool needs { C, std.Unsafe } {
+    let m = fresh(0x4000)
+    while C.waitpid(pid, m, 0) != pid { }
+    peek32(m) == 0
+}

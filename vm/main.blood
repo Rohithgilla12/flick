@@ -1,0 +1,664 @@
+/// The VM program. `freeze` boots an image once and saves it. `pool` keeps woken copies ready, and
+/// each `worker` serves one command and dies. `once` wakes a single copy with no pool.
+namespace flickvm;
+
+/// State shared by the CPU thread and the pump thread: one page of 64-bit words. Each word has one
+/// writer, and the other side reads it only after a byte arrives on a pipe or an interrupt is raised.
+const T_SHARE: u64 = 0
+const T_CONN: u64 = 1
+const T_STDIN: u64 = 2
+const T_EVENT: u64 = 3
+const T_SEEN_R: u64 = 4
+const T_SEEN_W: u64 = 5
+const T_ACK_R: u64 = 6
+const T_ACK_W: u64 = 7
+const T_KICK_R: u64 = 8
+const T_KICK_W: u64 = 9
+const T_LIFELINE: u64 = 10
+const T_TTY: u64 = 11
+const T_WANTS: u64 = 12
+const T_CPU: u64 = 13
+/// 0 for an ordinary command. A background server is STARTING until its program runs, then RUNNING.
+const T_SERVER: u64 = 24
+const STARTING: u64 = 1
+const RUNNING: u64 = 2
+/// Where the next piece of a server's output goes in its log.
+const T_LOG_AT: u64 = 25
+/// The listening socket where `flick exec` reaches a server.
+const T_EXEC: u64 = 26
+const T_PUMP_POLL: u64 = 0x400
+const T_MSG: u64 = 0x800
+const T_BYTE: u64 = 0xc00
+const T_FUSE: u64 = 0x1000
+const NO_FD: u64 = 0xffffffff
+
+/// Guest registers and shared memory. These match guest/init.c.
+const DEVICE: u64 = 0x0b000000
+const R_FREEZE: u64 = 0x00
+const R_WAIT: u64 = 0x08
+const R_WALLNS: u64 = 0x10
+const R_EXIT: u64 = 0x18
+const R_OUT: u64 = 0x20
+const R_EVENT: u64 = 0x28
+const R_INACK: u64 = 0x30
+const R_SEED: u64 = 0x38
+const R_FUSE: u64 = 0x40
+const R_LOG: u64 = 0x48
+const R_QUEUE: u64 = 0x50
+const R_STARTED: u64 = 0x58
+const EV_STDIN: u64 = 1
+const EV_SIGNAL: u64 = 2
+const EV_EOF: u64 = 4
+const EV_CLOCK: u64 = 8
+const S_ROWS: u64 = 0x8
+const S_SEED: u64 = 0x100
+const S_REQ: u64 = 0x1000
+const REQ_MAX: u64 = 0x3efff
+const S_IN: u64 = 0x40000
+const IN_MAX: u64 = 0x40000
+const S_OUT: u64 = 0x80000
+const OUT_MAX: u64 = 0x80000
+
+/// File descriptors a worker inherits from its pool.
+const LISTENER: i32 = 3
+const REPORT: i32 = 4
+const LIFELINE: i32 = 5
+const POOL_LOG: i32 = 6
+
+/// What a server gets in place of the user's stdin and stdout.
+const CONTROL: i32 = 0
+const LOG: i32 = 1
+/// A log starts with this many bytes: a mark, the start time, the exit status with STATUS_KNOWN added, and the
+/// end time. Then each piece of output follows as its stream (1 or 2), its length, and its bytes.
+/// client/servers.blood reads it.
+const LOG_HEAD: u64 = 64
+const LOG_STATUS: u64 = 16
+const STATUS_KNOWN: u64 = 256
+
+const WINCH: u64 = 28
+const HURRY_MS: i32 = 30
+const CLOCK_CHECK_MS: i32 = 5000
+const CLOCK_SLACK_NS: u64 = 200000000
+/// The length a client sends to end the pool instead of running a command.
+const STOP: u64 = 0xffffffffffffffff
+/// The length a pool sends to end one waiting copy, whichever takes it.
+const RETIRE: u64 = 0xfffffffffffffffe
+/// Seconds without a command after which a pool keeps one copy instead of its full width.
+const QUIET: u64 = 30
+
+pub enum Mode {
+    Freeze { snap: str }
+    Worker
+    Once { request: Vec<u8> }
+}
+
+priv fn as_fd(word: u64) -> i32 { if word == NO_FD { -1 } else { word.to_i32() } }
+
+fn tell(st: u64, pipe: u64) needs { C, std.Unsafe } { let _ = C.write(as_fd(peek(st, pipe)), st + T_BYTE, 1) }
+
+/// Hands one event to the guest and waits until it has been read.
+priv fn post(st: u64, event: u64) needs { Hv, C, std.Unsafe } {
+    poke(st, T_EVENT, event)
+    let _ = Hv.set_irq(IRQ, true)
+    let _ = C.read(as_fd(peek(st, T_SEEN_R)), st + T_BYTE + 8, 1)
+}
+
+priv fn window_size(st: u64) needs { C, std.Unsafe } {
+    let at = st + T_BYTE + 16
+    if C.ioctl(as_fd(peek(st, T_STDIN)), 0x40087468, at) == 0 {
+        let both = peek32(at)
+        poke32(peek(st, T_SHARE) + S_ROWS, both & 0xffff)
+        poke32(peek(st, T_SHARE) + S_ROWS + 4, both >> 16)
+    }
+}
+
+/// How far the Mac's clock is ahead of its tick counter. The counter, which the guest's clock runs on, stands still
+/// while the Mac sleeps, so after a sleep this has grown.
+priv fn clock_lead() -> u64 needs { C } { C.wall_ns(0) - C.wall_ns(8) }
+
+/// Watches everything that can reach the guest from outside while it runs: the user's input, signals,
+/// and the client going away. Before a command arrives it only watches for the pool going away.
+priv fn pump(st: u64) needs { Hv, C, std.Unsafe } {
+    let p = st + T_PUMP_POLL
+    while true {
+        poll_slot(p, 0, as_fd(peek(st, T_KICK_R)))
+        poll_slot(p, 1, as_fd(peek(st, T_LIFELINE)))
+        let _ = C.poll(p, 2, -1)
+        if poll_ready(p, 0) { break }
+        if poll_ready(p, 1) { C.exit(0) }
+    }
+    let conn = as_fd(peek(st, T_CONN))
+    let input = as_fd(peek(st, T_STDIN))
+    let share = peek(st, T_SHARE)
+    let wanted = input >= 0 && peek(st, T_WANTS) == 1
+    let waiting = false
+    let hurried = true
+    let lead = clock_lead()
+    while true {
+        let now = clock_lead()
+        if now > lead + CLOCK_SLACK_NS || lead > now + CLOCK_SLACK_NS {
+            lead = now
+            post(st, EV_CLOCK)
+        }
+        poll_slot(p, 0, conn)
+        poll_slot(p, 1, if wanted && !waiting { input } else { -1 })
+        poll_slot(p, 2, as_fd(peek(st, T_ACK_R)))
+        if C.poll(p, 3, if hurried { HURRY_MS } else { CLOCK_CHECK_MS }) == 0 {
+            if hurried && peek(st, T_CPU) != 0 { let _ = C.schedule(peek(st, T_CPU).to_u32(), 1, 0, 0) }
+            hurried = false
+            continue
+        }
+        if poll_ready(p, 2) {
+            let _ = C.read(as_fd(peek(st, T_ACK_R)), st + T_BYTE + 8, 1)
+            waiting = false
+        }
+        // The user's command has its answer. From now on signals come through the server's own socket.
+        if conn != CONTROL && peek(st, T_SERVER) == RUNNING {
+            let _ = C.close(conn)
+            conn = CONTROL
+            continue
+        }
+        if poll_ready(p, 0) {
+            if C.read(conn, st + T_BYTE + 8, 1) != 1 {
+                if peek(st, T_SERVER) == RUNNING { continue }
+                C.exit(0)
+            }
+            let sig = peek8(st + T_BYTE + 8).to_u64()
+            if sig == 0 || sig > 64 { continue }
+            if sig == WINCH { window_size(st) }
+            post(st, EV_SIGNAL | (sig << 8))
+        }
+        if wanted && !waiting && poll_ready(p, 1) {
+            let n = C.read(input, share + S_IN, IN_MAX)
+            if n > 0 {
+                waiting = true
+                post(st, EV_STDIN | (n.to_u64() << 32))
+            } else if n == 0 || last_error() != 35 {
+                wanted = false
+                post(st, EV_EOF)
+            }
+        }
+    }
+}
+
+/// Asks macOS to run the CPU thread at once, on a fast core, when a command arrives. Without this, a
+/// thread that has been idle often starts on a slow one. The pump thread ends it after a short while,
+/// so a long computation competes with other programs like any other.
+priv fn hurry(st: u64) needs { C, std.Unsafe } {
+    let p = st + T_BYTE + 64
+    poke32(p, 0)
+    poke32(p + 4, 240000)
+    poke32(p + 8, 480000)
+    poke32(p + 12, 1)
+    poke(st, T_CPU, C.this_thread().to_u64())
+    let _ = C.schedule(peek(st, T_CPU).to_u32(), 2, p, 4)
+}
+
+@c_fn("flick_pump")
+pub fn flick_pump(st: u64) -> u64 {
+    provide { std.Unsafe } { provide { Hv, C } { pump(st) } }
+    0
+}
+
+/// Reads one request: a 16-byte head (length, then zero) carrying the client's stdin, stdout, and stderr, then the text.
+/// A server comes with a fourth file, its listening socket for `flick exec`.
+priv fn receive(st: u64) -> bool needs { C, std.Unsafe } {
+    let conn = as_fd(peek(st, T_CONN))
+    let m = st + T_MSG
+    let head = m + 0x80
+    let req = peek(st, T_SHARE) + S_REQ
+    poke(m, 0, 0)
+    poke(m, 1, 0)
+    poke(m, 2, m + 0x40)
+    poke(m, 3, 2)
+    poke(m, 4, m + 0xc0)
+    poke(m, 5, 64)
+    poke(m, 8, head)
+    poke(m, 9, 16)
+    poke(m, 10, req)
+    poke(m, 11, REQ_MAX)
+    let got = C.recvmsg(conn, m, 0)
+    if got < 16 { return false }
+    let n = peek(head, 0)
+    if n == RETIRE { C.exit(0) }
+    if n == STOP {
+        poke(st, T_BYTE / 8 + 4, 0)
+        let _ = C.write(REPORT, st + T_BYTE + 32, 4)
+        C.exit(0)
+    }
+    let files = (peek32(m + 0xc0).to_u64() - 12) / 4
+    if n > REQ_MAX || files < 3 || files > 4 { return false }
+    let have = got.to_u64() - 16
+    while have < n {
+        let r = C.read(conn, req + have, n - have)
+        if r <= 0 { return false }
+        have += r.to_u64()
+    }
+    poke8(req + n, 0)
+    for i in 0..3 {
+        let from = peek32(m + 0xc0 + 12 + i * 4).to_i32()
+        let _ = C.dup2(from, i.to_i32())
+        if from > 2 { let _ = C.close(from) }
+    }
+    if files == 4 { poke(st, T_EXEC, peek32(m + 0xc0 + 24).to_u64()) }
+    true
+}
+
+/// Whether someone is already waiting for a copy.
+priv fn queued(st: u64) -> bool needs { C, std.Unsafe } {
+    poll_slot(st + T_BYTE + 64, 0, LISTENER)
+    C.poll(st + T_BYTE + 64, 1, 0) > 0
+}
+
+/// Blocks until a command arrives, and leaves it in shared memory.
+priv fn next_request(st: u64, mode: Mode) needs { Hv, Net, Files, C, std.Unsafe } {
+    let req = peek(st, T_SHARE) + S_REQ
+    match mode {
+        .Once(request) => {
+            for i in 0..request.len() { poke8(req + i, request[i]) }
+            poke8(req + request.len(), 0)
+        }
+        _ => {
+            // With a queue this thread will not sleep, and hurrying many copies at once slows them all.
+            if !queued(st) { hurry(st) }
+            while true {
+                let conn = C.accept(LISTENER, 0, 0)
+                if conn < 0 { continue }
+                poke(st, T_CONN, conn.to_u64())
+                if receive(st) { break }
+                let _ = C.close(conn)
+            }
+            poke(st, T_BYTE / 8 + 4, C.getpid().to_u64())
+            let _ = C.write(REPORT, st + T_BYTE + 32, 4)
+            let _ = C.close(REPORT)
+            let _ = C.close(LISTENER)
+        }
+    }
+    poke(st, T_STDIN, 0)
+    let at = req
+    while peek8(at) != 0 {
+        let tag = peek8(at)
+        if tag == 'I' { poke(st, T_WANTS, 1) }
+        if tag == 'T' {
+            poke(st, T_TTY, 1)
+            window_size(st)
+        }
+        if tag == 'D' { poke(st, T_SERVER, STARTING) }
+        while peek8(at) != 0 { at += 1 }
+        at += 1
+    }
+    if peek(st, T_SERVER) == STARTING {
+        // Nobody types to a server. With -i its stdin only stays open.
+        poke(st, T_WANTS, 0)
+        poke(st, T_LOG_AT, LOG_HEAD)
+        let _ = C.fcntl(CONTROL, 4, 4)
+    }
+    tell(st, T_KICK_W)
+}
+
+/// Adds one piece of output to a server's log. When the disk is full the piece is lost and the server lives on.
+priv fn log(st: u64, stream: u64, at: u64, n: u64) needs { C, std.Unsafe } {
+    let m = st + T_MSG
+    poke(m, 0, stream | (n << 32))
+    poke(m, 1, m)
+    poke(m, 2, 8)
+    poke(m, 3, at)
+    poke(m, 4, n)
+    let from = peek(st, T_LOG_AT)
+    if C.pwritev(LOG, m + 8, 2, from.to_i64()) == (n + 8).to_i64() { poke(st, T_LOG_AT, from + n + 8) }
+}
+
+/// The server's program runs, so the user's command may return. Lets go of everything that belongs to the user.
+priv fn started(st: u64) needs { C, std.Unsafe } {
+    if peek(st, T_SERVER) != STARTING { return }
+    let _ = C.dup2(POOL_LOG, 2)
+    poke(st, T_SERVER, RUNNING)
+    poke8(st + T_BYTE + 40, 0)
+    let _ = C.write(as_fd(peek(st, T_CONN)), st + T_BYTE + 40, 1)
+    tell(st, T_ACK_W)
+}
+
+/// Reports the command's exit status and ends this VM. The kernel frees it after the user has the answer.
+priv fn finish(st: u64, code: u64) needs { C, std.Unsafe } {
+    if peek(st, T_SERVER) == RUNNING {
+        let m = st + T_MSG
+        poke(m, 0, STATUS_KNOWN + (code & 255))
+        poke(m, 1, C.wall_ns(0))
+        let _ = C.pwrite(LOG, m, 16, LOG_STATUS.to_i64())
+        C.exit(0)
+    }
+    let conn = as_fd(peek(st, T_CONN))
+    if conn < 0 { C.exit((code & 255).to_i32()) }
+    poke8(st + T_BYTE + 40, (code & 255).to_u8())
+    let _ = C.write(conn, st + T_BYTE + 40, 1)
+    C.exit(0)
+}
+
+priv fn on_write(st: u64, mut volumes: Vec<Volume>, cpu: Cpu, mem: u64, ram: u64, mode: Mode, reg: u64, v: u64) needs { Hv, Net, Files, C, std.Unsafe } {
+    let share = peek(st, T_SHARE)
+    if reg == R_OUT {
+        let to = v >> 32
+        let n = v & 0xffffffff
+        if n > OUT_MAX || to > 2 { die("the guest sent a bad output length") }
+        if to != 0 && peek(st, T_SERVER) != 0 { log(st, to, share + S_OUT, n) } else if to != 0 && !write_all(to.to_i32(), share + S_OUT, n) { finish(st, 141) }
+    } else if reg == R_EXIT {
+        finish(st, v)
+    } else if reg == R_STARTED {
+        started(st)
+    } else if reg == R_INACK {
+        tell(st, T_ACK_W)
+    } else if reg == R_FUSE {
+        volume_call(st, mut volumes, v >> 32, v & 0xffffffff)
+    } else if reg == R_LOG {
+        if v <= OUT_MAX { let _ = write_all(2, share + S_OUT, v) }
+    } else if reg == R_FREEZE {
+        match mode {
+            .Freeze(snap) => {
+                stop_cpus(st, SAVE)
+                save(snap, peek(st, T_HEAD), mem, ram, cpu.id)
+                C.exit(0)
+            }
+            _ => die("the guest asked to freeze twice")
+        }
+    } else { die("the guest wrote to an unknown register ($reg)") }
+}
+
+priv fn on_read(st: u64, mut volumes: Vec<Volume>, mut sockets: Sockets, cpu: Cpu, mode: Mode, reg: u64) -> u64 needs { Hv, Net, Files, C, std.Unsafe } {
+    if reg == R_WAIT {
+        let before: u64 = 0
+        ck("reading the clock", Hv.get_offset(cpu.id, mut before))
+        stop_cpus(st, HOLD)
+        let asleep = C.ticks()
+        next_request(st, mode)
+        // All CPUs must agree on the time to the tick.
+        poke(st, T_OFFSET, before + (C.ticks() - asleep))
+        ck("setting the clock", Hv.set_offset(cpu.id, peek(st, T_OFFSET)))
+        release_cpus(st)
+        volumes = volumes_open(st)
+        publish(st, mut sockets)
+        return 0
+    }
+    if reg == R_QUEUE {
+        match mode {
+            .Worker => { return if queued(st) { 1 } else { 0 } }
+            _ => { return 1 }
+        }
+    }
+    if reg == R_WALLNS { return C.wall_ns(0) }
+    if reg == R_SEED {
+        C.random(peek(st, T_SHARE) + S_SEED, 32)
+        return 0
+    }
+    if reg == R_EVENT {
+        let event = peek(st, T_EVENT)
+        let _ = Hv.set_irq(IRQ, false)
+        tell(st, T_SEEN_W)
+        return event
+    }
+    die("the guest read an unknown register ($reg)")
+    0
+}
+
+/// Runs the first CPU and answers the guest's device accesses. Ends through `finish`, `save`, or `die`.
+priv fn run(st: u64, cpu: Cpu, mem: u64, ram: u64, mode: Mode) needs { Hv, Net, Files, C, std.Unsafe } {
+    let id = cpu.id
+    let volumes: Vec<Volume> = []
+    let sockets = no_sockets()
+    while true {
+        ck("running the CPU", Hv.run(id))
+        let reason = peek32(cpu.exit)
+        if reason != 1 { die("the CPU stopped for an unknown reason ($reason)") }
+        let esr = peek(cpu.exit, 1)
+        if (esr >> 26) != 0x24 { plain_exit(st, cpu); continue }
+        let pc: u64 = 0
+        let at = peek(cpu.exit, 3)
+        let reg = ((esr >> 16) & 31).to_u32()
+        let _ = Hv.get_reg(id, PC, mut pc)
+        let network = (at & ~0xfff) == NET_DEVICE
+        if !network && (at & ~0xfff) != DEVICE { die("the guest touched an address that does not exist (${std.text.fmt_hex_u64(at, 1)})") }
+        if (esr & 64) != 0 {
+            let v: u64 = 0
+            if reg != 31 { let _ = Hv.get_reg(id, reg, mut v) }
+            let _ = Hv.set_reg(id, PC, pc + 4)
+            if network { net_write(st, mut sockets, at - NET_DEVICE, v) } else { on_write(st, mut volumes, cpu, mem, ram, mode, at - DEVICE, v) }
+        } else {
+            let v = if network { net_read(st, mut sockets, at - NET_DEVICE) } else { on_read(st, mut volumes, mut sockets, cpu, mode, at - DEVICE) }
+            if reg != 31 { let _ = Hv.set_reg(id, reg, v) }
+            let _ = Hv.set_reg(id, PC, pc + 4)
+        }
+    }
+}
+
+/// Starts the pump thread and answers the shared state page.
+priv fn state(mem: u64, lifeline: u64, head: u64, cpus: u64) -> u64 needs { Hv, Net, Files, C, std.Unsafe } {
+    let st = fresh(PAGE)
+    poke(st, T_SHARE, mem + SHARE - RAM)
+    poke(st, T_CONN, NO_FD)
+    poke(st, T_LIFELINE, lifeline)
+    poke(st, T_HEAD, head)
+    poke(st, T_COUNT, cpus)
+    for at in [T_SEEN_R, T_ACK_R, T_KICK_R] {
+        let (r, w) = pipe_pair()
+        poke(st, at, r.to_u64())
+        poke(st, at + 1, w.to_u64())
+    }
+    if C.thread(st + T_BYTE + 48, 0, C.pump_entry(), st) != 0 { die("cannot start a thread") }
+    st
+}
+
+priv fn map_image(dir: str) -> (u64, u64) needs { C, std.Unsafe } {
+    let fd = open_file("$dir/rootfs.erofs")
+    let size = C.lseek(fd, 0, 2).to_u64()
+    // Private, because the hypervisor refuses shared file mappings. Nothing writes here, so no copies are made.
+    let at = C.mmap(0, size, 1, 2, fd, 0)
+    if at == 0xffffffffffffffff { die("cannot map $dir/rootfs.erofs") }
+    let _ = C.close(fd)
+    (at, size)
+}
+
+/// Fills one placeholder of the device tree (see guest/guest.dts) with a 64-bit size, high byte first.
+priv fn fill(at: u64, len: u64, which: u8, value: u64) needs { C, std.Unsafe } {
+    let hit = false
+    for i in 0..len / 4 - 1 {
+        let p = at + i * 4
+        if peek8(p) == 0xf1 && peek8(p + 1) == 0x1c && peek8(p + 3) == which && peek32(p) == peek32(p + 4) {
+            for b in 0..8 { poke8(p + b, ((value >> (56 - b * 8)) & 255).to_u8()) }
+            hit = true
+            break
+        }
+    }
+    if !hit { die("the device tree has no placeholder $which") }
+}
+
+/// Writes the number of CPUs into the kernel's command line, over the two places left for it.
+priv fn fill_cpus(at: u64, len: u64, cpus: u64) needs { C, std.Unsafe } {
+    let word = std.bytes.of_str("nr_cpus=")
+    for i in 0..len - 10 {
+        let same = true
+        for k in 0..word.len() { if peek8(at + i + k) != word[k] { same = false; break } }
+        if !same { continue }
+        let text = std.bytes.of_str("$cpus ")
+        for k in 0..2 { poke8(at + i + 8 + k, text[k]) }
+        return
+    }
+    die("the device tree has no place for the number of CPUs")
+}
+
+/// Boots `kernel` with the image in `dir` and saves it at the point where it is ready for a command.
+priv fn freeze(dir: str, to: str, kernel: str, guest: str, cpus: u64, ram: u64) needs { Hv, Net, Files, C, std.Unsafe } {
+    let mem = fresh(ram)
+    let (image, image_size) = map_image(dir)
+    let _ = load(kernel, mem)
+    let initrd = load("$guest/initrd.cpio", mem + INITRD - RAM)
+    let tree = mem + DTB - RAM
+    let n = load("$guest/guest.dtb", tree)
+    fill(tree, n, 1, INITRD + initrd)
+    fill(tree, n, 2, ram)
+    fill(tree, n, 3, image_size)
+    fill_cpus(tree, n, cpus)
+    let _ = load("$dir/spec", mem + SHARE - RAM + S_REQ)
+    let head = fresh(HEAD)
+    poke(head, H_COUNT, cpus)
+    let st = state(mem, NO_FD, head, cpus)
+    machine(mem, ram, image, image_size, true)
+    let cpu = new_cpu(0)
+    start_cpus(st)
+    let offset: u64 = 0
+    ck("reading the clock", Hv.get_offset(cpu.id, mut offset))
+    poke(st, T_OFFSET, offset)
+    let _ = Hv.set_reg(cpu.id, PC, RAM)
+    let _ = Hv.set_reg(cpu.id, CPSR, 0x3c5)
+    let _ = Hv.set_reg(cpu.id, 0, DTB)
+    run(st, cpu, mem, ram, .Freeze(to.clone()))
+}
+
+/// Wakes one copy of the snapshot `snap`. The image it belongs to is in the same folder.
+priv fn wake(snap: str, mode: Mode, lifeline: u64) needs { Hv, Net, Files, C, std.Unsafe } {
+    let fd = open_file(snap)
+    let head = C.mmap(0, HEAD, 1, 2, fd, 0)
+    if head == 0xffffffffffffffff || peek(head, 0) != MAGIC { die("$snap is not a snapshot from this version") }
+    let ram = peek(head, H_RAM)
+    let mem = map_memory(head, fd)
+    let _ = C.close(fd)
+    let (image, image_size) = map_image(std.path.parent(snap) ?? ".")
+    let st = state(mem, lifeline, head, peek(head, H_COUNT))
+    poke(st, T_OFFSET, C.ticks() - peek(head, H_VCT))
+    machine(mem, ram, image, image_size, false)
+    let cpu = new_cpu(0)
+    restore_cpu(head, 0, cpu.id, peek(st, T_OFFSET))
+    start_cpus(st)
+    restore_gic(head)
+    release_cpus(st)
+    let _ = C.signal(13, 1)
+    let _ = C.qos(0x21, 0)
+    run(st, cpu, mem, ram, mode)
+}
+
+/// Starts one worker with exactly the descriptors it needs; answers its process number.
+priv fn spawn_worker(exe: str, snap: str, report: i32, lifeline: i32) -> i32 needs { C, std.Unsafe } {
+    let m = fresh(PAGE)
+    let _ = C.attr_init(m)
+    let _ = C.attr_flags(m, 0x4000)
+    let _ = C.acts_init(m + 8)
+    for i in 0..3 { let _ = C.acts_dup2(m + 8, i.to_i32(), i.to_i32()) }
+    let _ = C.acts_dup2(m + 8, LISTENER, LISTENER)
+    let _ = C.acts_dup2(m + 8, report, REPORT)
+    let _ = C.acts_dup2(m + 8, lifeline, LIFELINE)
+    let _ = C.acts_dup2(m + 8, 2, POOL_LOG)
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(exe) ?? c""
+        let role = std.ffi.CStr.from_str("worker") ?? c""
+        let image = std.ffi.CStr.from_str(snap) ?? c""
+        poke(m, 8, path.as_ptr())
+        poke(m, 9, role.as_ptr())
+        poke(m, 10, image.as_ptr())
+        poke(m, 11, 0)
+        let r = C.spawn(m + 128, path, m + 8, m, m + 64, peek(C.environ(), 0))
+        if r != 0 { die("cannot start $exe ($r)") }
+    }
+    peek32(m + 128).to_i32()
+}
+
+/// Ends one waiting copy. It goes through the socket like a command, so it cannot hit a copy that just took one.
+priv fn retire(m: u64, sock: str) needs { Net, C, std.Unsafe } {
+    let fd = Net.socket(1, 1, 0)
+    poke8(m + 256, 106)
+    poke8(m + 257, 1)
+    let at = m + 258
+    for b in std.bytes.of_str(sock) { poke8(at, b); at += 1 }
+    poke8(at, 0)
+    poke(m, 48, RETIRE)
+    poke(m, 49, 0)
+    if Net.connect(fd, m + 256, 106) == 0 { let _ = C.write(fd, m + 384, 16) }
+    let _ = C.close(fd)
+}
+
+/// Keeps `width` woken copies waiting on the listening socket it was started with. Each reports its process
+/// number when a command takes it, and is replaced. A quiet pool shrinks to one copy, because a Mac has
+/// room for 128 VMs across all images. Stops after `idle` seconds without a command.
+priv fn pool(exe: str, snap: str, sock: str, width: u64, idle: u64) needs { Net, C, std.Unsafe } {
+    // Descriptors 6 and up, so none collides with the numbers workers expect.
+    let (report_r, report_w) = pipe_pair()
+    let (life_r, life_w) = pipe_pair()
+    let up_report = C.fcntl(report_w, 0, 20)
+    let up_life = C.fcntl(life_r, 0, 21)
+    let _ = C.close(report_w)
+    let _ = C.close(life_r)
+    let waiting: Vec<i32> = []
+    let m = fresh(PAGE)
+    let last = C.wall_ns(6)
+    let crashes: u64 = 0
+    let shrunk = false
+    let full = false
+    while true {
+        if !full { while waiting.len() < (if shrunk { 1 } else { width }) { waiting.push(spawn_worker(exe, snap, up_report, up_life)) } }
+        poll_slot(m, 0, report_r)
+        let _ = C.poll(m, 1, if full { 50 } else { 2000 })
+        full = false
+        if poll_ready(m, 0) && C.read(report_r, m + 64, 4) == 4 {
+            let who = peek32(m + 64).to_i32()
+            if who == 0 { break }
+            waiting = [w for w in waiting if w != who]
+            last = C.wall_ns(6)
+            crashes = 0
+            shrunk = false
+        }
+        while true {
+            let gone = C.waitpid(-1, m + 128, 1)
+            if gone <= 0 { break }
+            if !waiting.contains(gone) { continue }
+            waiting = [w for w in waiting if w != gone]
+            let status = peek32(m + 128)
+            if status == TRY_AGAIN.to_u32() << 8 { full = true } else if status != 0 {
+                crashes += 1
+                if crashes > 8 { say("flick: workers keep dying, giving up\n"); C.exit(1) }
+            }
+        }
+        let quiet = C.wall_ns(6) - last
+        if quiet > idle * 1000000000 { break }
+        if !shrunk && quiet > QUIET * 1000000000 {
+            shrunk = true
+            for _i in 1..waiting.len() { retire(m, sock) }
+        }
+    }
+    let _ = provide { std.mem.Arena } { C.unlink(std.ffi.CStr.from_str(sock) ?? c"") }
+    // A client may have connected just before the name went away. Let the workers take it.
+    while true {
+        poll_slot(m, 0, LISTENER)
+        if C.poll(m, 1, 0) <= 0 { break }
+        let _ = C.usleep(1000)
+    }
+    let _ = C.usleep(100000)
+    let _ = C.close(life_w)
+    C.exit(0)
+}
+
+/// `once SNAP CMD...`: the request a client would send for a plain command with no options.
+priv fn plain_request(a: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 2..a.len() {
+        out.push('A')
+        for b in std.bytes.of_str(a[i]) { out.push(b) }
+        out.push(0)
+    }
+    out
+}
+
+pub fn main() {
+    let a = provide { std.sys.Host } { std.os.args() }
+    provide { std.Unsafe } {
+        // Keeps the threads' entry points in the program: only C refers to them.
+        if false { let _ = flick_pump(0); let _ = flick_watch(0); let _ = flick_cpu(0) }
+        provide { Hv, Net, Files, C } {
+            if a.len() == 7 && a[0] == "freeze" {
+                let cpus = std.num.parse_u64(a[5]) ?? 0
+                if cpus == 0 || cpus > CPUS_MAX { die("a VM has 1 to $CPUS_MAX CPUs") }
+                freeze(a[1], a[2], a[3], a[4], cpus, (std.num.parse_u64(a[6]) ?? 1024) * 1048576)
+            }
+            if a.len() == 2 && a[0] == "worker" { wake(a[1], .Worker, LIFELINE.to_u64()) }
+            if a.len() > 2 && a[0] == "once" { wake(a[1], .Once(plain_request(a)), NO_FD) }
+            if a.len() == 6 && a[0] == "pool" { pool(a[1], a[2], a[3], std.num.parse_u64(a[4]) ?? 4, std.num.parse_u64(a[5]) ?? 600) }
+            die("usage: flick-vm freeze DIR SNAP KERNEL GUEST CPUS MB | once SNAP CMD... | pool EXE SNAP SOCKET WIDTH IDLE | worker SNAP")
+        }
+    }
+}

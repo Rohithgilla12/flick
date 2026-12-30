@@ -1,0 +1,255 @@
+/// Apple's hypervisor calls, the machine we build with them, and freezing and waking its state.
+namespace flickvm;
+
+/// One 128-bit vector register, passed to C the way C passes a vector.
+@derive(Copy)
+@repr(transparent)
+pub struct Lanes { pub q: simd<u8, 16> }
+
+pub shareable extern service Hv {
+    fn vm_create(config: u64) -> i32 = "hv_vm_create"
+    fn vm_map(host: u64, ipa: u64, size: u64, flags: u64) -> i32 = "hv_vm_map"
+    fn vcpu_create(mut cpu: u64, mut exit: u64, config: u64) -> i32 = "hv_vcpu_create"
+    fn run(cpu: u64) -> i32 = "hv_vcpu_run"
+    fn interrupt(mut cpu: u64, n: u32) -> i32 = "hv_vcpus_exit"
+    fn set_reg(cpu: u64, reg: u32, value: u64) -> i32 = "hv_vcpu_set_reg"
+    fn get_reg(cpu: u64, reg: u32, mut value: u64) -> i32 = "hv_vcpu_get_reg"
+    fn set_sys(cpu: u64, reg: u16, value: u64) -> i32 = "hv_vcpu_set_sys_reg"
+    fn get_sys(cpu: u64, reg: u16, mut value: u64) -> i32 = "hv_vcpu_get_sys_reg"
+    fn set_simd(cpu: u64, reg: u32, value: Lanes) -> i32 = "hv_vcpu_set_simd_fp_reg"
+    fn get_simd(cpu: u64, reg: u32, out: u64) -> i32 = "hv_vcpu_get_simd_fp_reg"
+    fn set_offset(cpu: u64, value: u64) -> i32 = "hv_vcpu_set_vtimer_offset"
+    fn get_offset(cpu: u64, mut value: u64) -> i32 = "hv_vcpu_get_vtimer_offset"
+    fn gic_config() -> u64 = "hv_gic_config_create"
+    fn gic_dist(config: u64, base: u64) -> i32 = "hv_gic_config_set_distributor_base"
+    fn gic_redist(config: u64, base: u64) -> i32 = "hv_gic_config_set_redistributor_base"
+    fn gic_create(config: u64) -> i32 = "hv_gic_create"
+    fn set_dist(reg: u16, value: u64) -> i32 = "hv_gic_set_distributor_reg"
+    fn get_dist(reg: u16, mut value: u64) -> i32 = "hv_gic_get_distributor_reg"
+    fn set_redist(cpu: u64, reg: u32, value: u64) -> i32 = "hv_gic_set_redistributor_reg"
+    fn get_redist(cpu: u64, reg: u32, mut value: u64) -> i32 = "hv_gic_get_redistributor_reg"
+    fn redist_base(cpu: u64, mut at: u64) -> i32 = "hv_gic_get_redistributor_base"
+    fn set_icc(cpu: u64, reg: u16, value: u64) -> i32 = "hv_gic_set_icc_reg"
+    fn get_icc(cpu: u64, reg: u16, mut value: u64) -> i32 = "hv_gic_get_icc_reg"
+    fn set_irq(line: u32, level: bool) -> i32 = "hv_gic_set_spi"
+}
+
+const RAM: u64 = 0x40000000
+const SHARE: u64 = 0x43000000
+const SHARE_SIZE: u64 = 0x400000
+const DTB: u64 = 0x43400000
+const INITRD: u64 = 0x43800000
+const GICD: u64 = 0x08000000
+const GICR: u64 = 0x10000000
+/// Leaves room for 35 GB of memory below it and a 28 GB image above it.
+const IMAGE: u64 = 0x900000000
+const IRQ: u32 = 32
+const NO_ROOM: i32 = -85377019
+/// Exit status of a worker that found no room.
+const TRY_AGAIN: i32 = 75
+
+/// Snapshot file: one 256 KiB header of 64-bit words, then guest memory byte for byte.
+const HEAD: u64 = 0x40000
+const MAGIC: u64 = 0x32304b43494c46
+const H_RAM: u64 = 1
+const H_VCT: u64 = 2
+const H_NGIC: u64 = 3
+const H_COUNT: u64 = 4
+/// Interrupt controller registers that differ from reset, as (register, value) pairs. Replaying them
+/// takes microseconds. Apple's own saved form is a property list that takes 2 ms to load.
+const H_GIC: u64 = 512
+/// One block of words for each CPU, and what sits where inside it.
+const H_CPUS: u64 = 4096
+const CPU_WORDS: u64 = 512
+const H_BASE: u64 = 0
+const H_NREDIST: u64 = 1
+const H_REGS: u64 = 16
+const H_SYS: u64 = 64
+const H_ICC: u64 = 128
+const H_SIMD: u64 = 160
+const H_REDIST: u64 = 256
+const CPUS_MAX: u64 = 32
+/// Long empty stretches of guest memory, as (offset, length) pairs. A woken copy gets fresh memory there.
+/// Reading them from the file instead would fill the Mac's file cache with zeros, one page for each page used.
+const H_NHOLES: u64 = 5
+const H_HOLES: u64 = 20480
+const HOLES_MAX: u64 = 64
+/// What mincore says about a page that is in memory (1) or was moved to the compressor or swap (0x20).
+const IN_USE: u8 = 0x21
+const HOLE_MIN: u64 = 0x800000
+
+const PC: u32 = 31
+const CPSR: u32 = 34
+const REGS: u64 = 35
+
+/// CPU registers that make up a frozen guest. CNTV_CTL comes last so the timer cannot fire half restored.
+const SYS: [u16; 40] = [
+    0xc005, 0xc080, 0xc082, 0xc100, 0xc101, 0xc102, 0xc200, 0xc201, 0xc208, 0xe208,
+    0xc288, 0xc289, 0xc290, 0xc300, 0xc3a0, 0xc510, 0xc518, 0xc600, 0xc681, 0xc684,
+    0xde82, 0xde83, 0xc687, 0xde87, 0xc708, 0xd000, 0x8012, 0xc108, 0xc109, 0xc10a,
+    0xc10b, 0xc110, 0xc111, 0xc112, 0xc113, 0xc118, 0xc119, 0xc081, 0xdf1a, 0xdf19,
+]
+const ICC: [u16; 9] = [0xc665, 0xc664, 0xc230, 0xc643, 0xc663, 0xc644, 0xc648, 0xc666, 0xc667]
+
+@derive(Copy)
+pub struct Cpu { pub id: u64, pub exit: u64 }
+
+fn ck(what: str, r: i32) needs { C, std.Unsafe } {
+    if r != 0 { die("$what failed ($r)") }
+}
+
+/// Creates the VM, its interrupt controller, and its memory. The CPUs follow, each on its own thread.
+/// macOS runs 128 VMs at most. Beyond that a worker gives up and its pool tries again, while a freeze
+/// (`wait`) stays until there is room. Quiet pools make some within half a minute.
+fn machine(mem: u64, ram: u64, image: u64, image_size: u64, wait: bool) needs { Hv, C, std.Unsafe } {
+    let made = Hv.vm_create(0)
+    if made == NO_ROOM {
+        say("flick: this Mac is running as many VMs as it can${if wait { ", waiting for one to end" } else { "" }}\n")
+        if !wait { C.exit(TRY_AGAIN) }
+    }
+    while made == NO_ROOM {
+        let _ = C.usleep(50000)
+        made = Hv.vm_create(0)
+    }
+    ck("creating the VM", made)
+    let g = Hv.gic_config()
+    ck("interrupt controller", Hv.gic_dist(g, GICD))
+    ck("interrupt controller", Hv.gic_redist(g, GICR))
+    ck("interrupt controller", Hv.gic_create(g))
+    ck("mapping memory", Hv.vm_map(mem, RAM, ram, 7))
+    ck("mapping the image", Hv.vm_map(image, IMAGE, image_size, 5))
+}
+
+/// Creates CPU number `i` for the calling thread, which is the only one that may use it.
+fn new_cpu(i: u64) -> Cpu needs { Hv, C, std.Unsafe } {
+    let id: u64 = 0
+    let exit: u64 = 0
+    ck("creating a CPU", Hv.vcpu_create(mut id, mut exit, 0))
+    ck("CPU name", Hv.set_sys(id, SYS[0], 0x80000000 | i))
+    Cpu { id, exit }
+}
+
+/// Records one interrupt register as a (register, value) pair, unless it is at its reset value of zero.
+priv fn note(head: u64, count: u64, pairs: u64, reg: u64, v: u64) needs { std.Unsafe } {
+    if v == 0 { return }
+    let n = peek(head, count)
+    poke(head, pairs + n * 2, reg)
+    poke(head, pairs + n * 2 + 1, v)
+    poke(head, count, n + 1)
+}
+
+/// Enables come after groups, priorities, and routes. The distributor switch comes last.
+priv fn save_gic(head: u64) needs { Hv, C, std.Unsafe } {
+    let regs: Vec<u64> = []
+    for i in 1..32 { regs.push(0x80 + i * 4) }
+    for i in 8..255 { regs.push(0x400 + i * 4) }
+    for i in 2..64 { regs.push(0xc00 + i * 4) }
+    for i in 32..1020 { regs.push(0x6000 + i * 8) }
+    for i in 1..32 { for set in [0x200u64, 0x300, 0x100] { regs.push(set + i * 4) } }
+    regs.push(0)
+    for reg in regs {
+        let v: u64 = 0
+        ck("reading interrupts", Hv.get_dist(reg.to_u16(), mut v))
+        note(head, H_NGIC, H_GIC, reg, v)
+    }
+}
+
+fn restore_gic(head: u64) needs { Hv, C, std.Unsafe } {
+    for i in 0..peek(head, H_NGIC) { ck("restoring interrupts", Hv.set_dist(peek(head, H_GIC + i * 2).to_u16(), peek(head, H_GIC + i * 2 + 1))) }
+}
+
+fn cpu_block(head: u64, i: u64) -> u64 { head + (H_CPUS + i * CPU_WORDS) * 8 }
+
+/// Records CPU `i`. Its own thread calls this.
+fn save_cpu(head: u64, i: u64, cpu: u64) needs { Hv, C, std.Unsafe } {
+    let b = cpu_block(head, i)
+    let v: u64 = 0
+    ck("reading interrupts", Hv.redist_base(cpu, mut v))
+    poke(b, H_BASE, v)
+    for reg in [0x10080u64, 0x10400, 0x10404, 0x10408, 0x1040c, 0x10410, 0x10414, 0x10418, 0x1041c, 0x10c04, 0x10200, 0x10300, 0x10100] {
+        ck("reading interrupts", Hv.get_redist(cpu, reg.to_u32(), mut v))
+        note(b, H_NREDIST, H_REDIST, reg, v)
+    }
+    for r in 0..REGS {
+        ck("reading registers", Hv.get_reg(cpu, r.to_u32(), mut v))
+        poke(b, H_REGS + r, v)
+    }
+    for r in 0..SYS.len() {
+        ck("reading registers", Hv.get_sys(cpu, SYS[r], mut v))
+        poke(b, H_SYS + r, v)
+    }
+    for r in 0..ICC.len() {
+        ck("reading registers", Hv.get_icc(cpu, ICC[r], mut v))
+        poke(b, H_ICC + r, v)
+    }
+    for r in 0..32 { ck("reading registers", Hv.get_simd(cpu, r.to_u32(), b + (H_SIMD + r * 2) * 8)) }
+}
+
+/// Puts CPU `i` back as it was frozen, with its clock at `offset`. Its own thread calls this.
+fn restore_cpu(head: u64, i: u64, cpu: u64, offset: u64) needs { Hv, C, std.Unsafe } {
+    let b = cpu_block(head, i)
+    let base: u64 = 0
+    ck("restoring interrupts", Hv.redist_base(cpu, mut base))
+    if base != peek(b, H_BASE) { die("macOS placed the interrupts of CPU $i somewhere else") }
+    for r in 0..peek(b, H_NREDIST) { ck("restoring interrupts", Hv.set_redist(cpu, peek(b, H_REDIST + r * 2).to_u32(), peek(b, H_REDIST + r * 2 + 1))) }
+    for r in 0..REGS { ck("restoring registers", Hv.set_reg(cpu, r.to_u32(), peek(b, H_REGS + r))) }
+    for r in 0..32 {
+        let q = std.ffi.Ptr.from_raw<Lanes>(b + (H_SIMD + r * 2) * 8).read()
+        ck("restoring registers", Hv.set_simd(cpu, r.to_u32(), q))
+    }
+    ck("restoring the clock", Hv.set_offset(cpu, offset))
+    for r in 1..SYS.len() { ck("restoring registers", Hv.set_sys(cpu, SYS[r], peek(b, H_SYS + r))) }
+    for r in 0..ICC.len() { ck("restoring registers", Hv.set_icc(cpu, ICC[r], peek(b, H_ICC + r))) }
+}
+
+priv fn note_hole(head: u64, from: u64, to: u64) needs { std.Unsafe } {
+    if to - from >= HOLE_MIN && peek(head, H_NHOLES) < HOLES_MAX { note(head, H_NHOLES, H_HOLES, from, to - from) }
+}
+
+/// Maps guest memory from the snapshot open at `fd`: private, so that writes stay in this copy.
+fn map_memory(head: u64, fd: i32) -> u64 needs { C, std.Unsafe } {
+    let mem = C.mmap(0, peek(head, H_RAM), 3, 2, fd, HEAD.to_i64())
+    if mem == NOT_MAPPED { die("cannot map the snapshot") }
+    for i in 0..peek(head, H_NHOLES) {
+        let at = mem + peek(head, H_HOLES + i * 2)
+        if C.mmap(at, peek(head, H_HOLES + i * 2 + 1), 3, 0x1012, -1, 0) != at { die("cannot map fresh memory") }
+    }
+    mem
+}
+
+/// Writes the header and every guest page that is not all zeros. The rest stay holes in the file.
+/// Every CPU is stopped by now, and all but the first have saved themselves.
+fn save(path: str, head: u64, mem: u64, ram: u64, cpu: u64) needs { Hv, C, std.Unsafe } {
+    let offset: u64 = 0
+    ck("reading the clock", Hv.get_offset(cpu, mut offset))
+    poke(head, 0, MAGIC)
+    poke(head, H_RAM, ram)
+    poke(head, H_VCT, C.ticks() - offset)
+    save_cpu(head, 0, cpu)
+    save_gic(head)
+    // macOS only leaves holes in a new file, not in one written over.
+    let _ = provide { std.mem.Arena } { C.unlink(std.ffi.CStr.from_str(path) ?? c"") }
+    let fd = provide { std.mem.Arena } { C.creat(std.ffi.CStr.from_str(path) ?? c"", 0o600) }
+    if fd < 0 { die("cannot create $path") }
+    // Reading a page that was never used would make macOS allocate it, so ask which ones were.
+    let touched = fresh(ram / PAGE)
+    if C.mincore(mem, ram, touched) != 0 { die("cannot list the memory in use") }
+    let kept: u64 = 0
+    let after: u64 = 0
+    for page in 0..ram / PAGE {
+        if (peek8(touched + page) & IN_USE) == 0 { continue }
+        let at = page * PAGE
+        let used = false
+        for i in 0..PAGE / 8 { if peek(mem + at, i) != 0 { used = true; break } }
+        if used {
+            if C.pwrite(fd, mem + at, PAGE, (HEAD + at).to_i64()) != PAGE.to_i64() { die("cannot write $path") }
+            kept += PAGE
+            note_hole(head, after, at)
+            after = at + PAGE
+        }
+    }
+    note_hole(head, after, ram)
+    if C.pwrite(fd, head, HEAD, 0) != HEAD.to_i64() { die("cannot write $path") }
+    if C.ftruncate(fd, (HEAD + ram).to_i64()) != 0 { die("cannot size $path") }
+    say("flick: frozen, ${kept / 1048576} of ${ram / 1048576} MB in use\n")
+}

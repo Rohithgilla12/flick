@@ -1,0 +1,146 @@
+/// `flick exec`: one more command inside a running server. The server's VM process passes a stream from the socket
+/// `servers/NAME/exec` to guest/exec.c, which starts the command.
+///
+/// Unlike `run`, this copies the command's input and output itself. The VM process has one thread for all files and
+/// sockets of the server, so it must never wait for a user who paused a long listing. This process may.
+namespace flick;
+
+/// Both directions carry frames: a 32-bit kind, a 32-bit number, and for the first four kinds that many bytes.
+/// These match guest/exec.c.
+const F_REQUEST: u64 = 1
+const F_INPUT: u64 = 2
+const F_OUT: u64 = 3
+const F_ERR: u64 = 4
+const F_END: u64 = 5
+const F_SIGNAL: u64 = 6
+const F_SIZE: u64 = 7
+const F_TAKEN: u64 = 8
+const F_EXIT: u64 = 9
+const REQUEST_MAX: u64 = 0x3f000
+const INPUT_MAX: u64 = 0x20000
+
+/// A byte here says that the terminal has a new size. The signal handler writes it.
+const RESIZED: i32 = 10
+const WINCH: i32 = 28
+/// The signals passed on to the command: HUP, INT, QUIT, TERM, and WINCH, as a mask.
+const PASSED_ON: u32 = 0x08004007
+
+/// Signals go straight to the stream, because the rest of the program may be waiting for a slow reader.
+@c_fn("flick_on_exec_signal", signal_safe: true)
+pub fn flick_on_exec_signal(sig: i32) needs { C } {
+    let word: u64 = F_SIGNAL | (sig.to_u64() << 32)
+    let _ = if sig == WINCH { C.write_word(RESIZED, mut word, 1) } else { C.write_word(CONN, mut word, 8) }
+}
+
+/// Sends a frame whose bytes, if any, already sit at `m + 8`. No signal may put its own frame in the middle.
+/// A failure means the server has ended, which reading reports.
+priv fn send_frame(m: u64, kind: u64, n: u64) needs { C, std.Unsafe } {
+    poke(m, 0, kind | (n << 32))
+    let length = if kind <= F_ERR { 8 + n } else { 8 }
+    let mask = PASSED_ON
+    let _ = C.signal_mask(1, mut mask, 0)
+    let _ = write_out(CONN, m, length)
+    let _ = C.signal_mask(2, mut mask, 0)
+}
+
+priv fn send_size(m: u64) needs { C, std.Unsafe } {
+    poke(m, 1, 0)
+    let known = C.ioctl(0, 0x40087468, m + 8) == 0
+    send_frame(m, F_SIZE, if known { peek32(m + 8).to_u64() } else { 0 })
+}
+
+/// Moves input and output until the command ends. Answers its exit status.
+priv fn converse(input: bool, resized: i32) -> i32 needs { C, std.Unsafe } {
+    let got = fresh(CHUNK)
+    let typed = fresh(INPUT_MAX + 0x4000)
+    let p = fresh(0x4000)
+    let wants = input
+    // One piece of input travels at a time, so that a signal never waits behind input that nobody reads.
+    let free = true
+    let have: u64 = 0
+    let kind: u64 = 0
+    let left: u64 = 0
+    while true {
+        poll_slot(p, 0, CONN)
+        poll_slot(p, 1, if wants && free { 0 } else { -1 })
+        poll_slot(p, 2, resized)
+        if C.poll(p, 3, -1) < 0 { continue }
+        if poll_ready(p, 2) {
+            let _ = C.read(resized, p + 64, 1)
+            send_size(p + 128)
+        }
+        if poll_ready(p, 1) {
+            let n = C.read(0, typed + 8, INPUT_MAX)
+            if n > 0 {
+                free = false
+                send_frame(typed, F_INPUT, n.to_u64())
+            } else if n == 0 || !again() {
+                wants = false
+                send_frame(typed, F_END, 0)
+            }
+        }
+        if !poll_ready(p, 0) { continue }
+        let n = C.read(CONN, got + have, CHUNK - have)
+        if n < 0 && again() { continue }
+        // The server ended, and the command with it.
+        if n <= 0 { return 137 }
+        have += n.to_u64()
+        let at: u64 = 0
+        while true {
+            if left > 0 {
+                let part = if have - at < left { have - at } else { left }
+                if !write_out((kind - F_OUT + 1).to_i32(), got + at, part) { return 141 }
+                at += part
+                left -= part
+            }
+            if have - at < 8 { break }
+            kind = peek32(got + at).to_u64()
+            let number = peek32(got + at + 4).to_u64()
+            at += 8
+            if kind == F_EXIT { return (number & 255).to_i32() }
+            if kind == F_TAKEN { free = true } else if kind == F_OUT || kind == F_ERR { left = number } else { return 125 }
+        }
+        have -= at
+        if have > 0 && at > 0 { let _ = C.memmove(got, got + at, have) }
+    }
+    125
+}
+
+/// flick exec [options] NAME COMMAND...
+fn exec(a: Vec<str>) -> i32 needs { C, std.Unsafe } {
+    let r = parse(a, true)
+    let h = home()
+    let dir = "${servers(h)}/${r.image}"
+    if r.image.contains("/") || r.image.starts_with(".") || state(dir) is .None { die("there is no server called ${r.image}. See: flick ps -a") }
+    if !running(dir) { die("${r.image} is not running. See: flick ps -a") }
+    if r.request.len() > REQUEST_MAX { die("the command is too long") }
+    let tries: u64 = 0
+    // Refused also means that very many arrive at this moment.
+    while !enter(dir) || !try_connect("exec") {
+        tries += 1
+        if tries == 200 || !running(dir) { die("${r.image} does not answer") }
+        let _ = C.usleep(5000)
+    }
+    let m = fresh((r.request.len() + 0x8000) / 0x4000 * 0x4000)
+    for option in [0x1022i32, 0x1001, 0x1002] {
+        poke32(m, 0x80000)
+        let _ = C.setsockopt(CONN, 0xffff, option, m, 4)
+    }
+    let terminal = r.tty && !r.server
+    let resized: i32 = -1
+    if terminal {
+        if C.pipe(m) != 0 { die("cannot make a pipe") }
+        resized = peek32(m).to_i32()
+        let _ = C.dup2(peek32(m + 4).to_i32(), RESIZED)
+    }
+    let _ = C.copy_in(m + 8, r.request)
+    send_frame(m, F_REQUEST, r.request.len())
+    if terminal { send_size(m) }
+    let saved = if terminal { raw_terminal() } else { 0 }
+    let _ = C.signal_plain(13, 1)
+    for sig in [1i32, 2, 3, 15] { let _ = C.signal(sig, C.on_exec_signal()) }
+    if terminal { let _ = C.signal(WINCH, C.on_exec_signal()) }
+    let code = converse(r.input && !r.server, resized)
+    if saved != 0 { let _ = C.tcsetattr(0, 1, saved) }
+    code
+}

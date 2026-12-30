@@ -1,0 +1,8 @@
+Package {
+    name: "flick"
+    entry: "flick.main"
+    caps: [.Env, .Stdio]
+    ffi: Ffi {
+        symbols: ["sysconf", "mmap", "munmap", "memmove", "pread", "chdir", "rmdir", "clock_gettime_nsec_np", "open", "read", "write", "close", "dup2", "poll", "socket", "connect", "bind", "listen", "sendmsg", "setsockopt", "signal", "getpid", "kill", "getuid", "getcwd", "proc_pidpath", "mkdir", "lstat", "stat", "unlink", "rename", "flock", "isatty", "tcgetattr", "tcsetattr", "cfmakeraw", "waitpid", "usleep", "opendir", "readdir", "posix_spawn*", "memcpy", "strlen", "realpath", "_exit", "__error", "_NSGetEnviron", "flick_on_signal", "flick_on_exec_signal", "sigprocmask", "ioctl", "pipe"]
+    }
+}

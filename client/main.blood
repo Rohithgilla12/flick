@@ -1,0 +1,491 @@
+/// The command people and agents type. It hands its stdin, stdout, and stderr to a waiting VM and
+/// passes on the exit status. It never loads Apple's framework, which takes 1 ms.
+namespace flick;
+
+const VERSION: str = "0.1.0"
+
+const USAGE: str = "usage:
+  flick run [options] IMAGE [COMMAND...]   run one command in its own fresh VM
+  flick pull IMAGE [--docker|--registry]   fetch or refresh an image
+  flick images                             list images that are ready
+  flick stop [IMAGE]                       end the waiting copies now (they end by themselves when idle)
+
+servers, which run in the background:
+  flick run -d [--name NAME] [options] IMAGE [COMMAND...]   start one and print its name
+  flick ps [-a] [-q]                       list them, with -a also those that have ended
+  flick logs [-f] [--tail N] NAME          show what one has written, with -f until it ends
+  flick exec [-d] [-i] [-t] [-e NAME[=VALUE]] [-w FOLDER] [-u USER] NAME COMMAND...
+                                           run one more command inside one
+  flick stop [-t SECONDS] NAME...          ask them to stop, and end them after 10 seconds
+  flick rm [-f] NAME...                    remove them and their logs, with -f even while they run
+
+options for run, as in docker:
+  -d  -i  -t  -e NAME[=VALUE]  -w FOLDER  -u USER[:GROUP]  -v SOURCE:TARGET[:ro]
+  -p [ADDRESS:]PORT:GUESTPORT  --network none  --entrypoint COMMAND  --rm  --name NAME
+  --cpus NUMBER  -m MEMORY     size of the VM, such as --cpus 4 -m 8g. Otherwise FLICK_CPUS and
+                               FLICK_MEMORY decide, and without them it has 1 CPU and 1g
+"
+
+/// The connection sits at this number so the signal handler can find it without any state.
+const CONN: i32 = 9
+const STOP: u64 = 0xffffffffffffffff
+
+/// Passes a signal on to the command in the guest: one byte, its number.
+@c_fn("flick_on_signal", signal_safe: true)
+pub fn flick_on_signal(sig: i32) needs { C } {
+    let word: u64 = sig.to_u64()
+    let _ = C.write_word(CONN, mut word, 1)
+}
+
+pub struct Home {
+    /// Where flick is installed: bin, store, kernel, and guest sit inside it.
+    root: str
+    /// Private folder for sockets, short because socket paths may hold only 103 bytes.
+    run: str
+}
+
+fn home() -> Home needs { C, std.Unsafe } {
+    let m = fresh(0x4000)
+    if C.pidpath(C.getpid(), m, 4096) <= 0 { die("cannot find where flick is installed") }
+    let exe = text_at(m)
+    let root = std.path.parent(std.path.parent(exe) ?? "/") ?? "/"
+    Home { root: root.clone(), run: "/tmp/flick-${C.getuid()}" }
+}
+
+/// `alpine` means `alpine:latest`. The store keeps one folder per image, with `/` written as `+`.
+fn full_name(image: str) -> str {
+    let tagged = false
+    for b in std.bytes.of_str(image) {
+        if b == '/' { tagged = false }
+        if b == ':' || b == '@' { tagged = true }
+    }
+    if tagged { image.clone() } else { "$image:latest" }
+}
+priv fn folder(h: Home, name: str) -> str { "${h.root}/store/${name.replace("/", "+")}" }
+
+/// How large a VM is. Each size of an image has its own snapshot and its own pool.
+@derive(Copy)
+pub struct Size { cpus: u64, mb: u64 }
+
+const MB_MIN: u64 = 256
+/// The guest's address layout ends here (see vm/hv.blood).
+const MB_MAX: u64 = 32768
+/// Memory is rounded up to a multiple of this, so that nearly equal sizes share a snapshot.
+const MB_STEP: u64 = 64
+const CPUS_MAX: u64 = 32
+
+priv fn cpus(text: str) -> u64 needs { C, std.Unsafe } {
+    let have = C.sysconf(58).to_u64()
+    let most = if have < CPUS_MAX { have } else { CPUS_MAX }
+    let n = std.num.parse_u64(text) ?? 0
+    if n == 0 || n > most { die("the number of CPUs must be a whole number from 1 to $most, not $text") }
+    n
+}
+
+/// `512m`, `8g`, or a plain number of bytes, as in Docker.
+priv fn megabytes(text: str) -> u64 needs { C, std.Unsafe } {
+    let digits: u64 = 0
+    for b in std.bytes.of_str(text) {
+        if b < '0' || b > '9' { break }
+        digits += 1
+    }
+    let unit = text[digits..].lower()
+    let scale: u64 = if unit == "" || unit == "b" { 1 } else if unit == "k" || unit == "kb" { 1024 } else if unit == "m" || unit == "mb" { 1048576 } else if unit == "g" || unit == "gb" { 1073741824 } else { 0 }
+    let n = if digits < 13 { std.num.parse_u64(text[..digits]) ?? 0 } else { 0 }
+    if n == 0 || scale == 0 || n > MB_MAX * 1048576 / scale { die("memory must be a whole number such as 512m or 8g, up to ${MB_MAX / 1024}g, not $text") }
+    let step = MB_STEP * 1048576
+    let mb = (n * scale + step - 1) / step * MB_STEP
+    if n * scale < MB_MIN * 1048576 { die("a VM needs at least ${MB_MIN}m of memory, not $text") }
+    let have = (C.sysconf(200) * C.sysconf(29)).to_u64() / 1048576
+    if mb > have { die("this Mac has ${have / 1024}g of memory, so $text is too much") }
+    mb
+}
+
+priv fn default_size() -> Size needs { C, std.Unsafe } { Size { cpus: cpus(setting("FLICK_CPUS", "1")), mb: megabytes(setting("FLICK_MEMORY", "1g")) } }
+
+priv fn snapshot(dir: str, size: Size) -> str { "$dir/${size.cpus}x${size.mb}.snap" }
+
+priv fn socket_path(h: Home, snap: str) -> str {
+    let x: u64 = 0xcbf29ce484222325
+    for b in std.bytes.of_str(snap) { x = (x ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+    "${h.run}/${std.text.fmt_hex_u64(x, 16)}"
+}
+
+fn address(path: str) -> u64 needs { C, std.Unsafe } {
+    let at = fresh(0x4000)
+    poke8(at, 106)
+    poke8(at + 1, 1)
+    let _ = C.copy_in(at + 2, std.bytes.of_str(path))
+    at
+}
+
+fn try_connect(path: str) -> bool needs { C, std.Unsafe } {
+    let fd = C.socket(1, 1, 0)
+    if C.connect(fd, address(path), 106) != 0 {
+        let _ = C.close(fd)
+        return false
+    }
+    if fd != CONN {
+        let _ = C.dup2(fd, CONN)
+        let _ = C.close(fd)
+    }
+    true
+}
+
+/// Sends the request, and with it three files: our stdin, stdout, and stderr. A server gets others in their place,
+/// and a fourth.
+priv fn send(request: Vec<u8>, length: u64, files: [i32]) needs { C, std.Unsafe } {
+    let m = fresh((request.len() + 0x7fff) / 0x4000 * 0x4000)
+    let _ = C.copy_in(m + 0x200, request)
+    poke(m, 2, m + 0x40)
+    poke(m, 3, 2)
+    poke(m, 4, m + 0xc0)
+    poke(m, 5, 12 + files.len() * 4)
+    poke(m, 8, m + 0x80)
+    poke(m, 9, 16)
+    poke(m, 10, m + 0x200)
+    poke(m, 11, request.len())
+    poke(m, 16, length)
+    poke32(m + 0xc0, (12 + files.len() * 4).to_u32())
+    poke32(m + 0xc4, 0xffff)
+    poke32(m + 0xc8, 1)
+    for i in 0..files.len() { poke32(m + 0xcc + i * 4, files[i].to_u32()) }
+    let sent = C.sendmsg(CONN, m, 0)
+    if sent < 0 { die("cannot pass stdin, stdout, and stderr on. Is one of them closed?") }
+    let done = sent.to_u64()
+    while done < 16 + request.len() {
+        let r = C.write(CONN, m + 0x200 + done - 16, request.len() + 16 - done)
+        if r <= 0 { die("the VM went away while taking the command") }
+        done += r.to_u64()
+    }
+}
+
+priv fn lock(path: str) -> i32 needs { C, std.Unsafe } {
+    let fd = provide { std.mem.Arena } { C.open(std.ffi.CStr.from_str(path) ?? c"", 0x1000202, 0o600) }
+    if fd < 0 || C.flock(fd, 2) != 0 { die("cannot lock $path") }
+    fd
+}
+
+/// Fetches an image. This removes its snapshots, which belong to the version before.
+priv fn fetch(h: Home, name: str, how: str) needs { C, std.Unsafe } {
+    let dir = folder(h, name)
+    say("flick: preparing $name (first use only)\n")
+    let import_args: Vec<str> = ["/usr/bin/python3", "${h.root}/import.py", name.clone(), dir.clone()]
+    if how.len() > 0 { import_args.push(how.clone()) }
+    if !finish_ok(start(import_args, [0, 2, 2], false)) { C.exit(125) }
+}
+
+/// Boots an image once at this size, so that later runs only have to wake it.
+priv fn freeze(h: Home, name: str, size: Size) needs { C, std.Unsafe } {
+    let dir = folder(h, name)
+    let snap = snapshot(dir, size)
+    if !finish_ok(start(["${h.root}/bin/flick-vm", "freeze", dir.clone(), "$snap.part", "${h.root}/kernel/Image", "${h.root}/guest", "${size.cpus}", "${size.mb}"], [0, 2, 2], false)) { die("cannot start $name") }
+    let r = provide { std.mem.Arena } { C.rename(std.ffi.CStr.from_str("$snap.part") ?? c"", std.ffi.CStr.from_str(snap) ?? c"") }
+    if r != 0 { die("cannot save $snap") }
+}
+
+fn private_folder(path: str) needs { C, std.Unsafe } {
+    let st = fresh(0x4000)
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) ?? c""
+        let _ = C.mkdir(p, 0o700)
+        if C.lstat(p, st) != 0 || (peek32(st + 4) & 0xffff) != 0o40700 || peek32(st + 16) != C.getuid() { die("$path must be a folder that only you can use") }
+    }
+}
+
+priv fn setting(name: str, otherwise: str) -> str needs { C, std.Unsafe } {
+    let at = peek(C.environ(), 0)
+    let want = "$name="
+    while peek(at, 0) != 0 {
+        let e = text_at(peek(at, 0))
+        if e.starts_with(want) { return e[want.len()..].clone() }
+        at += 8
+    }
+    otherwise.clone()
+}
+
+/// Starts a pool for this image at this size, then connects. The listening socket exists before the pool does, so
+/// the request simply waits in it until the first copy is awake.
+priv fn start_pool(h: Home, name: str, size: Size, sock: str) needs { C, std.Unsafe } {
+    private_folder(h.run)
+    let held = lock("$sock.lock")
+    if try_connect(sock) { let _ = C.close(held); return }
+    let dir = folder(h, name)
+    let snap = snapshot(dir, size)
+    if mode_of(snap) is .None {
+        // Pools of other sizes may be starting too, and only one of them may fetch the image.
+        let image = lock("${socket_path(h, dir)}.lock")
+        if mode_of("$dir/rootfs.erofs") is .None { fetch(h, name, "") }
+        freeze(h, name, size)
+        let _ = C.close(image)
+    }
+    let listener = C.socket(1, 1, 0)
+    let _ = provide { std.mem.Arena } { C.unlink(std.ffi.CStr.from_str(sock) ?? c"") }
+    if C.bind(listener, address(sock), 106) != 0 || C.listen(listener, 128) != 0 { die("cannot listen at $sock") }
+    let (nothing, log) = provide { std.mem.Arena } { (C.open(c"/dev/null", 2, 0), C.open(std.ffi.CStr.from_str("$sock.log") ?? c"", 0x20a, 0o600)) }
+    let exe = "${h.root}/bin/flick-vm"
+    let _ = start([exe.clone(), "pool", exe.clone(), snap, sock.clone(), setting("FLICK_POOL", "4"), setting("FLICK_IDLE", "600")], [nothing, log, log, listener], true)
+    let _ = C.close(listener)
+    if !try_connect(sock) { die("the pool did not start; see $sock.log") }
+    let _ = C.close(held)
+}
+
+pub struct Run {
+    request: Vec<u8>
+    tty: bool
+    input: bool
+    /// For `exec`, the name of the server.
+    image: str
+    size: Size
+    /// Set by -d. For `run` this is a server, and the rest is what its folder needs.
+    server: bool
+    name: str
+    keep: bool
+    ports: Vec<str>
+    entry: str
+    args: Vec<str>
+}
+
+priv fn put(mut out: Vec<u8>, tag: u8, text: str) {
+    out.push(tag)
+    for b in std.bytes.of_str(text) { out.push(b) }
+    out.push(0)
+}
+
+priv fn volume(mut out: Vec<u8>, spec: str) needs { C, std.Unsafe } {
+    let parts: Vec<str> = [p.clone() for p in spec.split(":")]
+    if parts.len() < 2 || parts.len() > 3 || !parts[1].starts_with("/") { die("-v needs SOURCE:TARGET or SOURCE:TARGET:ro, not $spec") }
+    if !parts[0].contains("/") && parts[0] != "." && parts[0] != ".." { die("-v ${parts[0]}: named volumes are not supported, use a folder such as ./${parts[0]}") }
+    let read_only = parts.len() == 3 && parts[2] == "ro"
+    if parts.len() == 3 && !read_only && parts[2] != "rw" { die("-v option ${parts[2]} is not supported") }
+    let m = fresh(0x4000)
+    let found = provide { std.mem.Arena } { C.realpath(std.ffi.CStr.from_str(parts[0]) ?? c"", m) }
+    if found == 0 { die("-v ${parts[0]}: no such file or folder") }
+    let source = text_at(m)
+    let kind = (mode_of(source) ?? 0) & 0xf000
+    if kind != 0x4000 && kind != 0x8000 { die("-v ${parts[0]}: only files and folders can be shared") }
+    put(mut out, 'S', source)
+    put(mut out, 'V', "${if kind == 0x4000 { "d" } else { "f" }}${if read_only { "r" } else { "w" }}${parts[1]}")
+}
+
+/// `8080:80` becomes `ADDRESS:8080:80` with the address as one number. Ports open on this Mac only, unless
+/// the user names another address.
+priv fn port(spec: str) -> str needs { C, std.Unsafe } {
+    let parts: Vec<str> = [p.clone() for p in (if spec.ends_with("/tcp") { spec[..spec.len() - 4].clone() } else { spec.clone() }).split(":")]
+    if parts.len() == 2 { parts = ["127.0.0.1", parts[0].clone(), parts[1].clone()] }
+    let ip: u64 = 0
+    let numbers: u64 = 0
+    if parts.len() == 3 {
+        for n in parts[0].split(".") {
+            ip = ip * 256 + (std.num.parse_u64(n) ?? 256)
+            numbers += 1
+        }
+        let from = std.num.parse_u64(parts[1]) ?? 0
+        let to = std.num.parse_u64(parts[2]) ?? 0
+        if numbers == 4 && ip < 0x100000000 && from > 0 && from < 65536 && to > 0 && to < 65536 { return "$ip:$from:$to" }
+    }
+    die("-p needs PORT:GUESTPORT or ADDRESS:PORT:GUESTPORT, TCP only, not $spec")
+    ""
+}
+
+/// Turns the command line of `run` or `exec` into a request. Options flick does not have are refused, never skipped.
+fn parse(a: Vec<str>, exec: bool) -> Run needs { C, std.Unsafe } {
+    let r = Run { request: [], tty: false, input: false, image: "", size: default_size(), server: false, name: "", keep: true, ports: [], entry: "", args: [] }
+    let i: u64 = 1
+    while i < a.len() && a[i].starts_with("-") && a[i].len() > 1 {
+        let flag = a[i].clone()
+        let value = ""
+        let has_value = false
+        if flag.starts_with("--") && flag.contains("=") {
+            let cut = flag.find("=") ?? 0
+            value = flag[cut + 1..].clone()
+            flag = flag[..cut].clone()
+            has_value = true
+        }
+        i += 1
+        if flag == "--rm" && !exec { r.keep = false; continue }
+        if flag == "--init" && !exec { continue }
+        if flag == "--detach" { flag = "-d" }
+        if flag == "--interactive" { flag = "-i" }
+        if flag == "--tty" { flag = "-t" }
+        let switches = !flag.starts_with("--")
+        for b in std.bytes.of_str(flag[1..]) { if b != 'i' && b != 't' && b != 'd' { switches = false } }
+        if switches {
+            if flag.contains("d") && !r.server { r.server = true; put(mut r.request, 'D', "") }
+            if flag.contains("i") { r.input = true; put(mut r.request, 'I', "") }
+            if flag.contains("t") { r.tty = true; put(mut r.request, 'T', "") }
+            continue
+        }
+        let known: Vec<str> = if exec { ["-e", "--env", "-w", "--workdir", "-u", "--user"] } else { ["-e", "--env", "-w", "--workdir", "-u", "--user", "-v", "--volume", "--entrypoint", "--network", "--net", "--platform", "-p", "--publish", "--cpus", "-m", "--memory", "--name"] }
+        if !known.contains(flag) { die("option $flag is not supported. Run flick without arguments to see what is") }
+        if !has_value {
+            if i >= a.len() { die("$flag needs a value") }
+            value = a[i].clone()
+            i += 1
+        }
+        if flag == "-e" || flag == "--env" {
+            if value.contains("=") { put(mut r.request, 'E', value) } else {
+                let v = setting(value, "\n")
+                if v != "\n" { put(mut r.request, 'E', "$value=$v") }
+            }
+        } else if flag == "-w" || flag == "--workdir" { put(mut r.request, 'W', value) } else if flag == "-u" || flag == "--user" { put(mut r.request, 'U', value) } else if flag == "-v" || flag == "--volume" { volume(mut r.request, value) } else if flag == "--cpus" { r.size.cpus = cpus(value) } else if flag == "-m" || flag == "--memory" { r.size.mb = megabytes(value) } else if flag == "--entrypoint" { put(mut r.request, 'N', value); r.entry = value } else if flag == "--name" { r.name = value } else if flag == "--platform" {
+            if value != "linux/arm64" && value != "linux/arm64/v8" { die("only linux/arm64 images run here, not $value") }
+        } else if flag == "-p" || flag == "--publish" { put(mut r.request, 'P', port(value)); r.ports.push(value) } else if value == "none" { put(mut r.request, 'X', "") } else if value != "bridge" && value != "default" { die("--network can be bridge or none, not $value") }
+    }
+    if exec && i + 1 >= a.len() { die("use: flick exec [options] NAME COMMAND...") }
+    if i >= a.len() { die("name an image to run\n$USAGE") }
+    r.image = if exec { a[i].clone() } else { full_name(a[i]) }
+    for j in i + 1..a.len() { put(mut r.request, 'A', a[j]); r.args.push(a[j].clone()) }
+    if r.name != "" && !r.server { die("--name is for servers, so it needs -d") }
+    r
+}
+
+/// Starts a server and answers once its program runs, so a taken port or a missing command is reported here.
+priv fn serve(h: Home, r: Run) -> i32 needs { C, std.Unsafe } {
+    let words: Vec<str> = if r.entry != "" { [r.entry.clone()] } else { [] }
+    let usual: Vec<str> = []
+    let sig = "15"
+    for l in lines_of("${folder(h, r.image)}/spec") {
+        if l.starts_with("N") && r.entry == "" { words.push(l[1..].clone()) }
+        if l.starts_with("A") && r.entry == "" { usual.push(l[1..].clone()) }
+        if l.starts_with("G") { sig = l[1..].clone() }
+    }
+    for w in (if r.args.len() > 0 { r.args } else { usual }) { words.push(w.clone()) }
+    let c = claim(h, r.image, r.name, r.ports, r.keep, joined(words, " "), sig)
+    send(r.request, r.request.len(), [c.control, c.log, 2, c.exec])
+    let m = fresh(0x4000)
+    let got = C.read(CONN, m, 1)
+    if got == 1 && peek8(m) == 0 {
+        let _ = C.print(1, "${c.name}\n")
+        return 0
+    }
+    give_up(h, c)
+    if got == 1 { peek8(m).to_i32() } else { 125 }
+}
+
+/// Lets every key reach the command. Answers where the old settings are, or 0 when stdin is no terminal.
+fn raw_terminal() -> u64 needs { C, std.Unsafe } {
+    if C.isatty(0) != 1 { return 0 }
+    let saved = fresh(0x4000)
+    let _ = C.tcgetattr(0, saved)
+    let raw = saved + 0x200
+    let _ = C.tcgetattr(0, raw)
+    C.cfmakeraw(raw)
+    let _ = C.tcsetattr(0, 0, raw)
+    saved
+}
+
+priv fn run(a: Vec<str>) -> i32 needs { C, std.Unsafe } {
+    let r = parse(a, false)
+    let h = home()
+    if r.name != "" { check_name(h, r.name) }
+    let sock = socket_path(h, snapshot(folder(h, r.image), r.size))
+    if !try_connect(sock) { start_pool(h, r.image, r.size, sock) }
+    if r.server { return serve(h, r) }
+    let saved = if r.tty { raw_terminal() } else { 0 }
+    send(r.request, r.request.len(), [0, 1, 2])
+    for sig in [1i32, 2, 3, 15, 28] { let _ = C.signal(sig, C.on_signal()) }
+    let m = fresh(0x4000)
+    let got = C.read(CONN, m, 1)
+    while got < 0 && peek32(C.errno()) == 4 { got = C.read(CONN, m, 1) }
+    if saved != 0 { let _ = C.tcsetattr(0, 1, saved) }
+    if got != 1 { die("the VM stopped unexpectedly; see $sock.log") }
+    peek8(m).to_i32()
+}
+
+priv fn stop_one(h: Home, snap: str) -> bool needs { C, std.Unsafe } {
+    if !try_connect(socket_path(h, snap)) { return false }
+    send([], STOP, [0, 1, 2])
+    let m = fresh(0x4000)
+    let _ = C.read(CONN, m, 1)
+    true
+}
+
+/// flick stop [-t SECONDS] NAME... False when it names an image instead, whose waiting copies are to end.
+/// A server comes first when both have the name.
+priv fn stop_named(h: Home, a: Vec<str>) -> bool needs { C, std.Unsafe } {
+    let seconds: u64 = 10
+    let names: Vec<str> = []
+    let i: u64 = 1
+    while i < a.len() {
+        if a[i] == "-t" || a[i] == "--time" || a[i] == "--timeout" {
+            i += 1
+            if i == a.len() { die("-t needs a number of seconds") }
+            seconds = number(a[i], "-t")
+        } else if a[i].starts_with("-") { die("use: flick stop [-t SECONDS] NAME...") } else { names.push(a[i].clone()) }
+        i += 1
+    }
+    let known = [n.clone() for n in names if is_server(h, n)]
+    if names.len() == 1 && known.len() == 0 && images(h).contains(full_name(names[0]).replace("/", "+")) { return false }
+    if names.len() == 0 { die("use: flick stop [-t SECONDS] NAME...") }
+    for n in names { if !known.contains(n) { die("there is no server called $n. See: flick ps -a") } }
+    stop_servers(h, names, seconds)
+    for n in names { let _ = C.print(1, "$n\n") }
+    true
+}
+
+/// The names in a folder, sorted, without hidden ones.
+fn names_in(path: str) -> Vec<str> needs { C, std.Unsafe } { [n.clone() for n in all_names_in(path) if !n.starts_with(".")] }
+
+fn all_names_in(path: str) -> Vec<str> needs { C, std.Unsafe } {
+    let out: Vec<str> = []
+    let d = provide { std.mem.Arena } { C.opendir(std.ffi.CStr.from_str(path) ?? c"") }
+    if d == 0 { return out }
+    while true {
+        let e = C.readdir(d)
+        if e == 0 { break }
+        out.push(text_at(e + 21))
+    }
+    out.sort()
+    out
+}
+
+priv fn images(h: Home) -> Vec<str> needs { C, std.Unsafe } { [n.clone() for n in names_in("${h.root}/store") if mode_of("${h.root}/store/$n/rootfs.erofs") is .Some(_)] }
+
+priv fn snapshots(dir: str) -> Vec<str> needs { C, std.Unsafe } { ["$dir/$n" for n in names_in(dir) if n.ends_with(".snap")] }
+
+pub fn main() {
+    let a = provide { std.sys.Host } { std.os.args() }
+    provide { std.Unsafe } {
+        provide { C } {
+            if a.len() > 1 && a[0] == "run" { C.exit(run(a)) }
+            if a.len() == 1 && (a[0] == "--version" || a[0] == "version") { let _ = C.print(1, "flick $VERSION\n"); C.exit(0) }
+            if a.len() > 0 && a[0] == "exec" { C.exit(exec(a)) }
+            let h = home()
+            if a.len() > 1 && a[0] == "pull" {
+                let how = if a.len() > 2 { a[2].clone() } else { "" }
+                if how.len() > 0 && how != "--docker" && how != "--registry" { die("pull takes --docker or --registry, not $how") }
+                let name = full_name(a[1])
+                let size = default_size()
+                let dir = folder(h, name)
+                private_folder(h.run)
+                let image = lock("${socket_path(h, dir)}.lock")
+                let old = snapshots(dir)
+                fetch(h, name, how)
+                for snap in old { let _ = stop_one(h, snap) }
+                freeze(h, name, size)
+                let _ = C.close(image)
+                C.exit(0)
+            }
+            if a.len() == 1 && a[0] == "images" {
+                for name in images(h) { let _ = C.print(1, "${name.replace("+", "/")}\n") }
+                C.exit(0)
+            }
+            if a.len() > 0 && a[0] == "ps" { show_servers(h, a); C.exit(0) }
+            if a.len() > 0 && a[0] == "logs" { show_logs(h, a); C.exit(0) }
+            if a.len() > 0 && a[0] == "rm" { remove_servers(h, a); C.exit(0) }
+            if a.len() > 1 && a[0] == "stop" && stop_named(h, a) { C.exit(0) }
+            if a.len() > 0 && a[0] == "stop" {
+                let names: Vec<str> = if a.len() > 1 { [full_name(a[1]).replace("/", "+")] } else { images(h) }
+                for name in names {
+                    let stopped = false
+                    for snap in snapshots("${h.root}/store/$name") { if stop_one(h, snap) { stopped = true } }
+                    if stopped { let _ = C.print(1, "stopped ${name.replace("+", "/")}\n") }
+                }
+                C.exit(0)
+            }
+            say(USAGE)
+            C.exit(2)
+        }
+    }
+}

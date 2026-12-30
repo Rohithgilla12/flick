@@ -1,0 +1,12 @@
+/bin/
+/dist/
+/servers/
+/store/
+/kernel/Image
+/kernel/build.log
+/guest/init
+/guest/initrd.cpio
+/guest/guest.dtb
+.blood-cache/
+__pycache__/
+.DS_Store

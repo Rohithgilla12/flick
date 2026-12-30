@@ -1,0 +1,401 @@
+/// Servers started with `run -d`. Each one is a folder, `servers/NAME`, and a VM process that looks after itself.
+/// The folder holds:
+///   log      its output and end status, in the form vm/main.blood writes. The VM process keeps it locked, so the
+///            lock tells whether the server lives, even after a crash. No process numbers are kept, because macOS
+///            gives them out again.
+///   control  a socket that takes signals, one byte each
+///   exec     a socket where `flick exec` connects (see client/exec.blood)
+///   about    what `ps` shows: see `About`
+namespace flick;
+
+const LOG_HEAD: u64 = 64
+const LOG_MARK: u64 = 0x31676f6c6b63696c
+const STATUS_KNOWN: u64 = 256
+const CHUNK: u64 = 0x100000
+
+/// One line each in the file, in this order.
+pub struct About {
+    image: str
+    ports: str
+    /// `rm` for a server that is removed once it has ended.
+    keep: str
+    /// The signal that asks this image to stop, as Linux numbers it.
+    signal: str
+    command: str
+}
+
+pub struct State {
+    running: bool
+    started: u64
+    ended: u64
+    /// 0 when the server ended without leaving a status, or has not ended.
+    status: u64
+}
+
+/// What starting a server leaves in our hands until the VM process has taken over.
+pub struct Claim { name: str, log: i32, control: i32, exec: i32 }
+
+fn servers(h: Home) -> str { "${h.root}/servers" }
+
+priv fn remove_file(path: str) needs { C, std.Unsafe } { let _ = provide { std.mem.Arena } { C.unlink(std.ffi.CStr.from_str(path) ?? c"") } }
+
+priv fn rename_to(from: str, to: str) -> bool needs { C, std.Unsafe } {
+    provide { std.mem.Arena } { C.rename(std.ffi.CStr.from_str(from) ?? c"", std.ffi.CStr.from_str(to) ?? c"") } == 0
+}
+
+fn enter(path: str) -> bool needs { C, std.Unsafe } { provide { std.mem.Arena } { C.chdir(std.ffi.CStr.from_str(path) ?? c"") } == 0 }
+
+fn joined(parts: Vec<str>, between: str) -> str {
+    let out = ""
+    for i in 0..parts.len() { out = if i == 0 { parts[i].clone() } else { "$out$between${parts[i]}" } }
+    out
+}
+
+/// The lines of a small file.
+fn lines_of(path: str) -> Vec<str> needs { C, std.Unsafe } {
+    let fd = provide { std.mem.Arena } { C.open(std.ffi.CStr.from_str(path) ?? c"", 0x1000000, 0) }
+    if fd < 0 { return [] }
+    let m = fresh(CHUNK)
+    let n: u64 = 0
+    while n < CHUNK - 1 {
+        let r = C.read(fd, m + n, CHUNK - 1 - n)
+        if r <= 0 { break }
+        n += r.to_u64()
+    }
+    let _ = C.close(fd)
+    // The image's defaults end each entry with a zero byte, and `about` with a line end.
+    for i in 0..n { if peek8(m + i) == 0 { poke8(m + i, '\n') } }
+    [l.clone() for l in text_at(m).split("\n")]
+}
+
+priv fn about(dir: str) -> About needs { C, std.Unsafe } {
+    let l = lines_of("$dir/about")
+    while l.len() < 5 { l.push("") }
+    About { image: l[0].clone(), ports: l[1].clone(), keep: l[2].clone(), signal: l[3].clone(), command: l[4].clone() }
+}
+
+/// Nothing when there is no such server.
+fn state(dir: str) -> Option<State> needs { C, std.Unsafe } {
+    let fd = provide { std.mem.Arena } { C.open(std.ffi.CStr.from_str("$dir/log") ?? c"", 0x1000000, 0) }
+    if fd < 0 { return .None }
+    let running = C.flock(fd, 5) != 0
+    let m = fresh(0x4000)
+    let _ = C.pread(fd, m, LOG_HEAD, 0)
+    let _ = C.close(fd)
+    .Some(State { running, started: peek(m, 1), status: if running { 0 } else { peek(m, 2) }, ended: peek(m, 3) })
+}
+
+fn running(dir: str) -> bool needs { C, std.Unsafe } {
+    match state(dir) { .Some(s) => s.running, .None => false }
+}
+
+priv fn remove_folder(dir: str) needs { C, std.Unsafe } {
+    for f in ["log", "control", "exec", "about"] { remove_file("$dir/$f") }
+    let _ = provide { std.mem.Arena } { C.rmdir(std.ffi.CStr.from_str(dir) ?? c"") }
+}
+
+/// Takes the name away first, so that nobody sees half a server. The hidden name tells which process is at work on
+/// it, for `clear_leftovers`.
+priv fn remove(h: Home, name: str) needs { C, std.Unsafe } {
+    let gone = "${servers(h)}/.gone-${C.getpid()}-$name"
+    if rename_to("${servers(h)}/$name", gone) { remove_folder(gone) }
+}
+
+/// Removes hidden folders whose process was killed at work. One of our own number is from an earlier process.
+priv fn clear_leftovers(h: Home) needs { C, std.Unsafe } {
+    for name in all_names_in(servers(h)) {
+        if !name.starts_with(".new-") && !name.starts_with(".gone-") { continue }
+        let who = (std.num.parse_u64(name.split("-")[1]) ?? 0).to_i32()
+        if who > 0 && (who == C.getpid() || C.kill(who, 0) != 0) { remove_folder("${servers(h)}/$name") }
+    }
+}
+
+/// The servers that exist. Those started with --rm go away here once they have ended.
+priv fn server_names(h: Home) -> Vec<str> needs { C, std.Unsafe } {
+    let out: Vec<str> = []
+    for name in names_in(servers(h)) {
+        let dir = "${servers(h)}/$name"
+        if about(dir).keep == "rm" && !running(dir) { remove(h, name) } else { out.push(name.clone()) }
+    }
+    out
+}
+
+fn is_server(h: Home, name: str) -> bool needs { C, std.Unsafe } { !name.contains("/") && server_names(h).contains(name) }
+
+priv fn letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
+
+fn check_name(h: Home, name: str) needs { C, std.Unsafe } {
+    let good = name.len() > 0 && name.len() <= 64
+    for b in std.bytes.of_str(name) { if !letter(b) && b != '_' && b != '.' && b != '-' { good = false } }
+    if !good || !letter(std.bytes.of_str(name)[0]) { die("a name has up to 64 letters, digits, and _ . - and starts with a letter or digit, not $name") }
+    if is_server(h, name) { die("there is already a server called $name. Remove it with: flick rm -f $name") }
+}
+
+/// `nginx` for `docker.io/library/nginx:alpine`.
+priv fn name_from(image: str) -> str {
+    let out: Vec<u8> = []
+    let tag = false
+    for b in std.bytes.of_str(image) {
+        if b == '/' { out = []; tag = false; continue }
+        if b == ':' || b == '@' { tag = true }
+        if !tag { out.push(b) }
+    }
+    std.bytes.to_str(out) ?? "server"
+}
+
+/// Prepares a server's folder out of sight, then gives it its name. Only one of several callers can get a name.
+fn claim(h: Home, image: str, wanted: str, ports: Vec<str>, keep: bool, command: str, signal: str) -> Claim needs { C, std.Unsafe } {
+    private_folder(servers(h))
+    clear_leftovers(h)
+    let hidden = "${servers(h)}/.new-${C.getpid()}"
+    private_folder(hidden)
+    if !enter(hidden) { die("cannot use $hidden") }
+    // Read and write, created, new, locked, and closed on exec.
+    let (log, note) = provide { std.mem.Arena } { (C.open(c"log", 0x1000a22, 0o600), C.open(c"about", 0x1000a01, 0o600)) }
+    let control = C.socket(1, 2, 0)
+    let exec = C.socket(1, 1, 0)
+    if log < 0 || note < 0 || C.bind(control, address("control"), 106) != 0 || C.bind(exec, address("exec"), 106) != 0 || C.listen(exec, 128) != 0 { die("cannot prepare $hidden") }
+    let _ = C.print(note, "$image\n${joined(ports, ", ")}\n${if keep { "" } else { "rm" }}\n$signal\n${command.replace("\n", " ")}\n")
+    let _ = C.close(note)
+    let m = fresh(0x4000)
+    poke(m, 0, LOG_MARK)
+    poke(m, 1, C.wall_ns(0))
+    if C.write(log, m, LOG_HEAD) != LOG_HEAD.to_i64() { die("cannot write to $hidden. Is the disk full?") }
+    let base = if wanted == "" { name_from(image) } else { wanted.clone() }
+    let name = base.clone()
+    let n: u64 = 1
+    while !rename_to(hidden, "${servers(h)}/$name") {
+        if wanted != "" || n > 9999 {
+            remove_folder(hidden)
+            die("there is already a server called $name. Remove it with: flick rm -f $name")
+        }
+        n += 1
+        name = "$base-$n"
+    }
+    Claim { name, log, control, exec }
+}
+
+/// A server that never got going leaves nothing behind but its messages, which go to the user.
+fn give_up(h: Home, c: Claim) needs { C, std.Unsafe } {
+    let _ = replay(c.log, LOG_HEAD, 0)
+    remove(h, c.name)
+}
+
+priv fn show(fd: i32, at: u64, n: u64) needs { C, std.Unsafe } { if !write_out(fd, at, n) { C.exit(1) } }
+
+/// Copies whole pieces of output from `at` onwards to stdout and stderr, leaving out the first `skip` lines.
+/// Answers where it stopped and how many lines are still to leave out.
+priv fn replay(log: i32, at: u64, skip: u64) -> (u64, u64) needs { C, std.Unsafe } {
+    let m = fresh(CHUNK)
+    let from = at
+    let left = skip
+    while true {
+        let got = C.pread(log, m, CHUNK, from.to_i64())
+        if got < 8 { break }
+        let have = got.to_u64()
+        let i: u64 = 0
+        // Neighbouring pieces of one stream move together, so that many short lines take few writes.
+        let out: u64 = 0
+        let ready: u64 = 0
+        let stream: u32 = 1
+        while i + 8 <= have {
+            let to = peek32(m + i)
+            let n = peek32(m + i + 4).to_u64()
+            if to == 0 || to > 2 || n > CHUNK - 8 { die("the log is damaged here") }
+            if i + 8 + n > have { break }
+            let start = i + 8
+            i = start + n
+            while left > 0 && start < i {
+                if peek8(m + start) == '\n' { left -= 1 }
+                start += 1
+            }
+            if to != stream {
+                show(stream.to_i32(), m + out, ready)
+                stream = to
+                ready = 0
+            }
+            if ready == 0 { out = start } else { let _ = C.memmove(m + out + ready, m + start, i - start) }
+            ready += i - start
+        }
+        show(stream.to_i32(), m + out, ready)
+        if i == 0 { break }
+        from += i
+    }
+    let _ = C.munmap(m, CHUNK)
+    (from, left)
+}
+
+/// How many lines the log holds.
+priv fn count_lines(log: i32) -> u64 needs { C, std.Unsafe } {
+    let m = fresh(CHUNK)
+    let from = LOG_HEAD
+    let lines: u64 = 0
+    let open_line = false
+    while true {
+        let got = C.pread(log, m, CHUNK, from.to_i64())
+        if got < 8 { break }
+        let have = got.to_u64()
+        let i: u64 = 0
+        while i + 8 <= have {
+            let n = peek32(m + i + 4).to_u64()
+            if i + 8 + n > have { break }
+            for k in i + 8..i + 8 + n { if peek8(m + k) == '\n' { lines += 1 } }
+            if n > 0 { open_line = peek8(m + i + 7 + n) != '\n' }
+            i += 8 + n
+        }
+        if i == 0 { break }
+        from += i
+    }
+    if open_line { lines + 1 } else { lines }
+}
+
+fn number(text: str, what: str) -> u64 needs { C, std.Unsafe } {
+    let none: u64 = 0xffffffffffffffff
+    let n = std.num.parse_u64(text) ?? none
+    if n == none { die("$what needs a whole number, not $text") }
+    n
+}
+
+priv fn must_exist(h: Home, name: str) needs { C, std.Unsafe } {
+    if !is_server(h, name) { die("there is no server called $name. See: flick ps -a") }
+}
+
+/// flick logs [-f] [--tail N] NAME
+fn show_logs(h: Home, a: Vec<str>) needs { C, std.Unsafe } {
+    let follow = false
+    let tail: Option<u64> = .None
+    let name = ""
+    let i: u64 = 1
+    while i < a.len() {
+        if a[i] == "-f" || a[i] == "--follow" { follow = true } else if a[i] == "-n" || a[i] == "--tail" {
+            i += 1
+            if i == a.len() { die("--tail needs a number") }
+            if a[i] != "all" { tail = .Some(number(a[i], "--tail")) }
+        } else if a[i].starts_with("--tail=") {
+            if a[i] != "--tail=all" { tail = .Some(number(a[i][7..].clone(), "--tail")) }
+        } else if a[i].starts_with("-") || name != "" { die("use: flick logs [-f] [--tail N] NAME") } else { name = a[i].clone() }
+        i += 1
+    }
+    if name == "" { die("use: flick logs [-f] [--tail N] NAME") }
+    must_exist(h, name)
+    let dir = "${servers(h)}/$name"
+    let log = provide { std.mem.Arena } { C.open(std.ffi.CStr.from_str("$dir/log") ?? c"", 0x1000000, 0) }
+    let at = LOG_HEAD
+    let skip: u64 = 0
+    match tail {
+        .Some(n) => {
+            let lines = count_lines(log)
+            skip = if lines > n { lines - n } else { 0 }
+        }
+        .None => { }
+    }
+    while true {
+        // Looking before reading, so that the last words of a server that just ended are not missed.
+        let alive = follow && C.flock(log, 5) != 0
+        let (next, left) = replay(log, at, skip)
+        at = next
+        skip = left
+        if !alive { break }
+        let _ = C.usleep(20000)
+    }
+}
+
+/// Sends a signal by its Linux number. False when the server has just ended.
+priv fn signal(h: Home, name: str, sig: u64) -> bool needs { C, std.Unsafe } {
+    if !enter("${servers(h)}/$name") { return false }
+    let fd = C.socket(1, 2, 0)
+    let word = sig
+    let sent = C.connect(fd, address("control"), 106) == 0 && C.write_word(fd, mut word, 1) == 1
+    let _ = C.close(fd)
+    sent
+}
+
+/// Waits until the server has ended, at most this long.
+priv fn ends_within(dir: str, ms: u64) -> bool needs { C, std.Unsafe } {
+    let until = C.wall_ns(6) + ms * 1000000
+    while running(dir) {
+        if C.wall_ns(6) >= until { return false }
+        let _ = C.usleep(1000)
+    }
+    true
+}
+
+/// Asks every server to stop, all at once, and ends those that have not after `seconds`.
+fn stop_servers(h: Home, names: Vec<str>, seconds: u64) needs { C, std.Unsafe } {
+    for name in names {
+        let how = std.num.parse_u64(about("${servers(h)}/$name").signal) ?? 15
+        if running("${servers(h)}/$name") { let _ = signal(h, name, if seconds == 0 { 9 } else { how }) }
+    }
+    let until = C.wall_ns(6) + seconds * 1000000000
+    for name in names {
+        let dir = "${servers(h)}/$name"
+        let now = C.wall_ns(6)
+        if !ends_within(dir, if until > now { (until - now) / 1000000 } else { 0 }) {
+            let _ = signal(h, name, 9)
+            if !ends_within(dir, 5000) { die("$name does not stop") }
+        }
+    }
+}
+
+/// flick rm [-f] NAME...
+fn remove_servers(h: Home, a: Vec<str>) needs { C, std.Unsafe } {
+    let force = false
+    let names: Vec<str> = []
+    for i in 1..a.len() { if a[i] == "-f" || a[i] == "--force" { force = true } else if a[i].starts_with("-") { die("use: flick rm [-f] NAME...") } else { names.push(a[i].clone()) } }
+    if names.len() == 0 { die("use: flick rm [-f] NAME...") }
+    for name in names { must_exist(h, name) }
+    for name in names { if !force && running("${servers(h)}/$name") { die("$name is running. Stop it first, or use: flick rm -f $name") } }
+    if force { stop_servers(h, names, 0) }
+    for name in names {
+        // One started with --rm may be gone already.
+        remove(h, name)
+        let _ = C.print(1, "$name\n")
+    }
+}
+
+priv fn long_ago(ns: u64) -> str needs { C } {
+    let now = C.wall_ns(0)
+    let s = if now > ns { (now - ns) / 1000000000 } else { 0 }
+    let (n, unit) = if s < 60 { (s, "second") } else if s < 3600 { (s / 60, "minute") } else if s < 86400 { (s / 3600, "hour") } else { (s / 86400, "day") }
+    if n == 1 { "$n $unit" } else { "$n ${unit}s" }
+}
+
+/// At most 60 bytes, cut between two letters.
+priv fn shortened(text: str) -> str {
+    if text.len() <= 60 { return text.clone() }
+    let all = std.bytes.of_str(text)
+    let n: u64 = 57
+    while (all[n] & 0xc0) == 0x80 { n -= 1 }
+    "${text[..n]}..."
+}
+
+/// flick ps [-a] [-q]
+fn show_servers(h: Home, a: Vec<str>) needs { C, std.Unsafe } {
+    let all = false
+    let quiet = false
+    for i in 1..a.len() {
+        if a[i] == "-a" || a[i] == "--all" { all = true } else if a[i] == "-q" || a[i] == "--quiet" { quiet = true } else if a[i] == "-aq" || a[i] == "-qa" { all = true; quiet = true } else { die("use: flick ps [-a] [-q]") }
+    }
+    let rows: Vec<Vec<str>> = [["NAME", "IMAGE", "STATUS", "PORTS", "COMMAND"]]
+    for name in server_names(h) {
+        let dir = "${servers(h)}/$name"
+        match state(dir) {
+            .Some(s) => {
+                if !s.running && !all { continue }
+                if quiet { let _ = C.print(1, "$name\n"); continue }
+                let w = about(dir)
+                let status = if s.running { "Up ${long_ago(s.started)}" } else if s.status == 0 { "Lost" } else { "Exited (${s.status - STATUS_KNOWN}) ${long_ago(s.ended)} ago" }
+                rows.push([name.clone(), w.image.clone(), status, w.ports.clone(), shortened(w.command)])
+            }
+            .None => { }
+        }
+    }
+    if quiet { return }
+    let widths: Vec<u64> = [0, 0, 0, 0, 0]
+    for r in rows { for i in 0..5 { if r[i].len() > widths[i] { widths[i] = r[i].len() } } }
+    for r in rows {
+        let line = ""
+        for i in 0..4 { line = "$line${r[i]}${" ".repeat(widths[i] - r[i].len() + 3)}" }
+        let _ = C.print(1, "$line${r[4]}\n")
+    }
+}

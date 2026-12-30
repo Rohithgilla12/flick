@@ -1,0 +1,590 @@
+/// Folders and files shared from the Mac with -v. The guest's own kernel turns file access into FUSE
+/// messages, and this file answers them with ordinary macOS calls.
+///
+/// The guest is not trusted. Every name it sends is one path component, used relative to a folder that is
+/// already open, and links are never followed here. The guest's kernel follows links itself, inside the
+/// guest. So nothing outside the shared folder can be reached.
+namespace flickvm;
+
+pub shareable extern service Files {
+    fn openat(dir: i32, @ptr name: [u8], flags: i32, ...mode: u32) -> i32 = "openat"
+    fn fstatat(dir: i32, @ptr name: [u8], out: u64, flags: i32) -> i32 = "fstatat"
+    fn fstat(fd: i32, out: u64) -> i32 = "fstat"
+    fn fstatfs(fd: i32, out: u64) -> i32 = "fstatfs"
+    fn readlinkat(dir: i32, @ptr name: [u8], out: u64, n: u64) -> i64 = "readlinkat"
+    fn symlinkat(target: u64, dir: i32, @ptr name: [u8]) -> i32 = "symlinkat"
+    fn mkdirat(dir: i32, @ptr name: [u8], mode: u16) -> i32 = "mkdirat"
+    fn mkfifoat(dir: i32, @ptr name: [u8], mode: u16) -> i32 = "mkfifoat"
+    fn unlinkat(dir: i32, @ptr name: [u8], flags: i32) -> i32 = "unlinkat"
+    fn linkat(from: i32, @ptr name: [u8], to: i32, @ptr new: [u8], flags: i32) -> i32 = "linkat"
+    fn renameat(from: i32, @ptr name: [u8], to: i32, @ptr new: [u8], flags: u32) -> i32 = "renameatx_np"
+    fn fchmodat(dir: i32, @ptr name: [u8], mode: u16, flags: i32) -> i32 = "fchmodat"
+    fn utimensat(dir: i32, @ptr name: [u8], times: u64, flags: i32) -> i32 = "utimensat"
+    fn ftruncate(fd: i32, n: i64) -> i32 = "ftruncate"
+    fn pread(fd: i32, buf: u64, n: u64, at: i64) -> i64 = "pread"
+    fn fsync(fd: i32) -> i32 = "fsync"
+    fn fdopendir(fd: i32) -> u64 = "fdopendir"
+    fn readdir(dir: u64) -> u64 = "readdir"
+    fn closedir(dir: u64) -> i32 = "closedir"
+    fn umask(mode: u16) -> u16 = "umask"
+    fn setrlimit(which: i32, pair: u64) -> i32 = "setrlimit"
+}
+
+/// One way to reach a file. `name` ends with a zero byte.
+pub struct Place { parent: u64, name: Vec<u8> }
+
+/// One file or folder the guest has looked up. Its number is its place in `Volume.nodes`, counted from 1.
+/// Two names for one file, by hard link or by letter case, share a node, because the guest caches per node.
+pub struct Node {
+    /// Device and inode as one number, or 0 for the shared folder or file itself, which is always found by name.
+    file: u64
+    /// Only hints: a name counts when it still leads to `file`. So deleting and renaming need no bookkeeping,
+    /// and neither does a change made on the Mac.
+    places: Vec<Place>
+    /// Open folder, or -1. Reopened through its place when needed.
+    dir: i32
+    refs: u64
+}
+
+pub struct Entry { ino: u64, kind: u32, name: Vec<u8> }
+
+pub struct OpenFile { fd: i32, node: u64 }
+
+pub struct Volume {
+    read_only: bool
+    nodes: Vec<Node>
+    free: Vec<u64>
+    known: Map<u64, u64>
+    files: Vec<OpenFile>
+    listings: Vec<Vec<Entry>>
+    open_dirs: u64
+}
+
+const NOFOLLOW: i32 = 0x20
+const FOLDER_FLAGS: i32 = 0x1100100
+const OPEN_DIRS_MAX: u64 = 2000
+const REPLY_MAX: u64 = 0x7ff00
+const S_FUSEREQ: u64 = 0x100000
+const S_FUSEREP: u64 = 0x180000
+const ENOENT: i32 = 2
+const EIO: i32 = 5
+const EBADF: i32 = 9
+const EINVAL: i32 = 22
+/// Makes the guest look the name up again.
+const ESTALE: i32 = 116
+const EROFS: i32 = 30
+const ENOSYS: i32 = 38
+
+/// macOS error numbers differ from Linux ones above 34, and at 11.
+priv fn linux_errno(e: i32) -> i32 {
+    match e {
+        11 => 35
+        35 => 11
+        45 => 95
+        62 => 40
+        63 => 36
+        66 => 39
+        69 => 122
+        70 => 116
+        78 => 38
+        84 => 75
+        92 => 84
+        93 => 61
+        102 => 95
+        _ => if e > 0 && e <= 34 { e } else { EIO }
+    }
+}
+
+priv fn failed() -> i32 needs { C, std.Unsafe } { linux_errno(last_error()) }
+
+priv fn file_number(st: u64) -> u64 needs { std.Unsafe } { peek(st, 1) ^ peek32(st).to_u64().wrapping_mul(0x9e3779b97f4a7c15) }
+
+/// The name at `at`, with its closing zero, or an empty answer when it is not a single path component.
+priv fn component(at: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    let n: u64 = 0
+    while n < 1024 {
+        let b = peek8(at + n)
+        if b == '/' { return [] }
+        out.push(b)
+        n += 1
+        if b == 0 { break }
+    }
+    if n == 1 || n == 1024 || (n == 2 && out[0] == '.') || (n == 3 && out[0] == '.' && out[1] == '.') { return [] }
+    out
+}
+
+/// The open folder behind a node, opening it and its parents again if they were closed. -1 when that fails.
+priv fn folder_of(mut v: Volume, id: u64, scratch: u64) -> i32 needs { Files, C, std.Unsafe } {
+    if id == 0 || id > v.nodes.len() { return -1 }
+    if v.nodes[id - 1].dir >= 0 { return v.nodes[id - 1].dir }
+    if v.open_dirs > OPEN_DIRS_MAX {
+        for i in 1..v.nodes.len() {
+            if v.nodes[i].dir >= 0 && v.nodes[i].places.len() > 0 {
+                let _ = C.close(v.nodes[i].dir)
+                v.nodes[i].dir = -1
+            }
+        }
+        v.open_dirs = 0
+    }
+    if place_of(mut v, id, scratch) is .Some(p) {
+        let up = folder_of(mut v, p.parent, scratch)
+        if up < 0 { return -1 }
+        let fd = Files.openat(up, p.name, FOLDER_FLAGS, 0)
+        if fd >= 0 {
+            v.nodes[id - 1].dir = fd
+            v.open_dirs += 1
+        }
+        return fd
+    }
+    -1
+}
+
+/// A name that leads to this node now, and its macOS stat record in `scratch`. Names that no longer do are dropped.
+priv fn place_of(mut v: Volume, id: u64, scratch: u64) -> Option<Place> needs { Files, C, std.Unsafe } {
+    if id == 0 || id > v.nodes.len() { return .None }
+    while v.nodes[id - 1].places.len() > 0 {
+        let last = v.nodes[id - 1].places.len() - 1
+        let p = Place { parent: v.nodes[id - 1].places[last].parent, name: v.nodes[id - 1].places[last].name.clone() }
+        let up = folder_of(mut v, p.parent, scratch)
+        let found = up >= 0 && Files.fstatat(up, p.name, scratch, NOFOLLOW) == 0
+        if found && (v.nodes[id - 1].file == 0 || v.nodes[id - 1].file == file_number(scratch)) { return .Some(p) }
+        if v.nodes[id - 1].file == 0 { return .None }
+        let _ = (try v.nodes[id - 1].places.pop()).ok()
+    }
+    .None
+}
+
+/// Fills `scratch` with the macOS stat record of a node. Answers 0 or a Linux error number.
+priv fn stat_node(mut v: Volume, id: u64, scratch: u64) -> i32 needs { Files, C, std.Unsafe } {
+    if id == 0 || id > v.nodes.len() { return ENOENT }
+    if v.nodes[id - 1].dir >= 0 { return if Files.fstat(v.nodes[id - 1].dir, scratch) == 0 { 0 } else { failed() } }
+    if place_of(mut v, id, scratch) is .Some(_) { return 0 }
+    // Deleted, but perhaps still open.
+    for f in v.files { if f.node == id && f.fd >= 0 && Files.fstat(f.fd, scratch) == 0 { return 0 } }
+    ESTALE
+}
+
+/// Writes a FUSE attribute record from a macOS stat record. The Mac user's files appear to belong to
+/// whoever asks, as in Docker Desktop, because user numbers inside an image mean nothing on the Mac.
+priv fn put_attr(at: u64, st: u64, uid: u32, gid: u32) needs { std.Unsafe } {
+    poke(at, 0, peek(st, 1))
+    poke(at, 1, peek(st, 12))
+    poke(at, 2, peek(st, 13))
+    poke(at, 3, peek(st, 4))
+    poke(at, 4, peek(st, 6))
+    poke(at, 5, peek(st, 8))
+    poke32(at + 48, peek(st, 5).to_u32())
+    poke32(at + 52, peek(st, 7).to_u32())
+    poke32(at + 56, peek(st, 9).to_u32())
+    poke32(at + 60, peek32(st + 4) & 0xffff)
+    poke32(at + 64, peek32(st + 4) >> 16)
+    let mine = peek32(st + 16) != 0
+    poke32(at + 68, if mine { uid } else { 0 })
+    poke32(at + 72, if mine { gid } else { 0 })
+    poke32(at + 76, 0)
+    poke32(at + 80, peek32(st + 112))
+    poke32(at + 84, 0)
+}
+
+/// Finds or adds the node that `name` in `parent` leads to, and writes its entry record. Answers a Linux error number.
+priv fn put_entry(mut v: Volume, parent: u64, name: Vec<u8>, at: u64, scratch: u64, uid: u32, gid: u32) -> i32 needs { Files, C, std.Unsafe } {
+    let id = learn(mut v, parent, name, scratch)
+    if id == 0 { return failed() }
+    v.nodes[id - 1].refs += 1
+    poke(at, 0, id)
+    poke(at, 1, 0)
+    poke(at, 2, 1)
+    poke(at, 3, 1)
+    poke(at, 4, 0)
+    put_attr(at + 40, scratch, uid, gid)
+    0
+}
+
+/// The node that `name` in `parent` leads to, added if it is new, with its stat record in `scratch`. 0 when there is no such file.
+priv fn learn(mut v: Volume, parent: u64, name: Vec<u8>, scratch: u64) -> u64 needs { Files, C, std.Unsafe } {
+    let up = folder_of(mut v, parent, scratch)
+    if Files.fstatat(up, name, scratch, NOFOLLOW) != 0 { return 0 }
+    let file = file_number(scratch)
+    if v.known.get_cloned(file) is .Some(id) {
+        for p in v.nodes[id - 1].places { if p.parent == parent && p.name == name { return id } }
+        // Older names are checked again before use, so keeping a few is enough.
+        if v.nodes[id - 1].places.len() >= 64 { let _ = (try v.nodes[id - 1].places.remove(0)).ok() }
+        v.nodes[id - 1].places.push(Place { parent, name: name.clone() })
+        return id
+    }
+    let node = Node { file, places: [Place { parent, name: name.clone() }], dir: -1, refs: 0 }
+    let id = v.nodes.len() + 1
+    if (try v.free.pop()).ok() is .Some(slot) {
+        v.nodes[slot - 1] = node
+        id = slot
+    } else { v.nodes.push(node) }
+    v.known.insert(file, id)
+    id
+}
+
+priv fn forget(mut v: Volume, id: u64, count: u64) needs { C, std.Unsafe } {
+    if id < 2 || id > v.nodes.len() { return }
+    let refs = v.nodes[id - 1].refs
+    v.nodes[id - 1].refs = if refs > count { refs - count } else { 0 }
+    if refs > count || refs == 0 { return }
+    if v.nodes[id - 1].dir >= 0 {
+        let _ = C.close(v.nodes[id - 1].dir)
+        v.nodes[id - 1].dir = -1
+        if v.open_dirs > 0 { v.open_dirs -= 1 }
+    }
+    let _ = v.known.remove(v.nodes[id - 1].file)
+    v.nodes[id - 1].places = []
+    v.free.push(id)
+}
+
+priv fn keep_file(mut v: Volume, fd: i32, node: u64) -> u64 {
+    for i in 0..v.files.len() { if v.files[i].fd < 0 { v.files[i] = OpenFile { fd, node }; return i } }
+    v.files.push(OpenFile { fd, node })
+    v.files.len() - 1
+}
+priv fn file_of(v: Volume, handle: u64) -> i32 { if handle < v.files.len() { v.files[handle].fd } else { -1 } }
+
+priv fn list(mut v: Volume, id: u64, scratch: u64) -> i32 needs { Files, C, std.Unsafe } {
+    let dir = folder_of(mut v, id, scratch)
+    if dir < 0 { return -ENOENT }
+    let again = Files.openat(dir, [46u8, 0], FOLDER_FLAGS, 0)
+    if again < 0 { return -failed() }
+    let d = Files.fdopendir(again)
+    if d == 0 { return -EIO }
+    let out: Vec<Entry> = []
+    while true {
+        let e = Files.readdir(d)
+        if e == 0 { break }
+        let name: Vec<u8> = []
+        for i in 0..(peek32(e + 16) >> 16).to_u64() { name.push(peek8(e + 21 + i)) }
+        out.push(Entry { ino: peek(e, 0), kind: peek8(e + 20).to_u32(), name })
+    }
+    let _ = Files.closedir(d)
+    for i in 0..v.listings.len() { if v.listings[i].len() == 0 { v.listings[i] = out; return i.to_i32() } }
+    v.listings.push(out)
+    v.listings.len().to_i32() - 1
+}
+
+/// Opens the folders named in the request. A shared file is reached through its own folder, by name only.
+fn volumes_open(st: u64) -> Vec<Volume> needs { Files, C, std.Unsafe } {
+    let out: Vec<Volume> = []
+    let at = peek(st, T_SHARE) + S_REQ
+    let source: Vec<u8> = []
+    while peek8(at) != 0 {
+        let tag = peek8(at)
+        let text: Vec<u8> = []
+        at += 1
+        while peek8(at) != 0 { text.push(peek8(at)); at += 1 }
+        at += 1
+        text.push(0)
+        if tag == 'S' { source = text } else if tag == 'V' {
+            let v = Volume { read_only: text[1] == 'r', nodes: [], free: [], known: Map.new(), files: [], listings: [], open_dirs: 0 }
+            if text[0] == 'd' {
+                let fd = Files.openat(-2, source, FOLDER_FLAGS, 0)
+                if fd < 0 { die("cannot open the shared folder") }
+                v.nodes.push(Node { file: 0, places: [], dir: fd, refs: 1 })
+            } else {
+                // Node 1 must be the file itself, so its folder takes number 2, which the guest is never told.
+                let cut: u64 = 0
+                for i in 0..source.len() { if source[i] == '/' { cut = i } }
+                let folder: Vec<u8> = [b for b in source[..cut + 1]]
+                folder.push(0)
+                let fd = Files.openat(-2, folder, FOLDER_FLAGS, 0)
+                if fd < 0 { die("cannot open the shared file's folder") }
+                v.nodes.push(Node { file: 0, places: [Place { parent: 2, name: [b for b in source[cut + 1..]] }], dir: -1, refs: 1 })
+                v.nodes.push(Node { file: 0, places: [], dir: fd, refs: 0 })
+            }
+            out.push(v)
+        }
+    }
+    if out.len() > 0 {
+        let _ = Files.umask(0)
+        poke(st + T_BYTE + 64, 0, 10240)
+        poke(st + T_BYTE + 64, 1, 0x7fffffffffffffff)
+        let _ = Files.setrlimit(8, st + T_BYTE + 64)
+    }
+    out
+}
+
+/// Answers one FUSE message of `n` bytes, and leaves the reply and its length in shared memory.
+fn volume_call(st: u64, mut volumes: Vec<Volume>, which: u64, n: u64) needs { Files, C, std.Unsafe } {
+    let share = peek(st, T_SHARE)
+    let q = share + S_FUSEREQ
+    let a = share + S_FUSEREP
+    if which >= volumes.len() || n < 40 || n >= 0x80000 { die("the guest sent a bad file request") }
+    poke8(q + n, 0)
+    poke(share, 0, 0)
+    let op = peek32(q + 4)
+    let size: u64 = 0
+    let r = answer(mut volumes[which], st + T_FUSE, op, peek(q, 2), q + 40, n - 40, a + 16, peek32(q + 24), peek32(q + 28), mut size)
+    if op == 2 || op == 42 || op == 36 { return }
+    let len = if r == 0 { 16 + size } else { 16 }
+    poke32(a, len.to_u32())
+    std.ffi.MutPtr.from_raw<i32>(a + 4).write(-r)
+    poke(a, 1, peek(q, 1))
+    poke(share, 0, len)
+}
+
+/// `id` is the node, `in_` the message body, `out` the place for the reply body, whose length goes in `size`.
+/// Answers 0 or a Linux error number.
+priv fn answer(mut v: Volume, scratch: u64, op: u32, id: u64, in_: u64, n: u64, out: u64, uid: u32, gid: u32, mut size: u64) -> i32 needs { Files, C, std.Unsafe } {
+    let changes = (op >= 4 && op <= 13 && op != 5) || op == 16 || op == 35 || op == 43 || op == 45
+    if v.read_only && changes { return EROFS }
+    if op == 1 {
+        let name = component(in_)
+        if name.len() == 0 { return ENOENT }
+        size = 128
+        return put_entry(mut v, id, name, out, scratch, uid, gid)
+    }
+    if op == 2 { forget(mut v, id, peek(in_, 0)); return 0 }
+    if op == 42 {
+        for i in 0..peek32(in_).to_u64() {
+            if 8 + i * 16 + 16 > n { break }
+            forget(mut v, peek(in_, 1 + i * 2), peek(in_, 2 + i * 2))
+        }
+        return 0
+    }
+    if op == 3 || op == 4 {
+        if op == 4 {
+            let r = set_attr(mut v, id, in_, scratch)
+            if r != 0 { return r }
+        }
+        let by_handle = if op == 3 { (peek32(in_) & 1) != 0 } else { (peek32(in_) & 64) != 0 }
+        let fd = if by_handle { file_of(v, peek(in_, 1)) } else { -1 }
+        let r = if fd >= 0 { if Files.fstat(fd, scratch) == 0 { 0 } else { failed() } } else { stat_node(mut v, id, scratch) }
+        poke(out, 0, 1)
+        poke(out, 1, 0)
+        put_attr(out + 16, scratch, uid, gid)
+        size = 104
+        return r
+    }
+    if op == 5 {
+        let r: i64 = 0
+        if place_of(mut v, id, scratch) is .Some(p) {
+            r = Files.readlinkat(folder_of(mut v, p.parent, scratch), p.name, out, 4096)
+        } else { return ESTALE }
+        if r < 0 { return failed() }
+        size = r.to_u64()
+        return 0
+    }
+    if op == 6 {
+        let name = component(in_)
+        let up = folder_of(mut v, id, scratch)
+        if name.len() == 0 || up < 0 { return EINVAL }
+        if Files.symlinkat(in_ + name.len(), up, name) != 0 { return failed() }
+        size = 128
+        return put_entry(mut v, id, name, out, scratch, uid, gid)
+    }
+    if op == 8 || op == 9 || op == 35 {
+        let name = component(in_ + if op == 9 { 8 } else { 16 })
+        let up = folder_of(mut v, id, scratch)
+        if name.len() == 0 || up < 0 { return EINVAL }
+        let mode = if op == 35 { peek32(in_ + 4) } else { peek32(in_) }
+        size = 128
+        if op == 9 {
+            if Files.mkdirat(up, name, (mode & 0o7777).to_u16()) != 0 { return failed() }
+        } else if op == 8 && (mode & 0xf000) == 0x1000 {
+            if Files.mkfifoat(up, name, (mode & 0o7777).to_u16()) != 0 { return failed() }
+        } else if op == 8 && (mode & 0xf000) != 0x8000 { return 1 } else {
+            let asked = if op == 35 { peek32(in_) } else { 1 | 0x80 }
+            let flags = 0x1000000 | 0x100 | 0x200 | (asked & 3).to_i32() | (if (asked & 0x80) != 0 { 0x800 } else { 0 }) | (if (asked & 0x200) != 0 { 0x400 } else { 0 })
+            let fd = Files.openat(up, name, flags, mode & 0o7777)
+            if fd < 0 { return failed() }
+            if op == 8 { let _ = C.close(fd) } else {
+                let r = put_entry(mut v, id, name, out, scratch, uid, gid)
+                if r != 0 { let _ = C.close(fd); return r }
+                poke(out, 16, keep_file(mut v, fd, peek(out, 0)))
+                poke(out, 17, 0)
+                size = 144
+                return 0
+            }
+        }
+        return put_entry(mut v, id, name, out, scratch, uid, gid)
+    }
+    if op == 10 || op == 11 {
+        let name = component(in_)
+        let up = folder_of(mut v, id, scratch)
+        if name.len() == 0 || up < 0 { return ENOENT }
+        return if Files.unlinkat(up, name, if op == 11 { 0x80 } else { 0 }) == 0 { 0 } else { failed() }
+    }
+    if op == 12 || op == 45 {
+        let to = peek(in_, 0)
+        let how = if op == 45 { peek32(in_ + 8) } else { 0 }
+        let at = in_ + if op == 45 { 16 } else { 8 }
+        let old = component(at)
+        if old.len() == 0 { return EINVAL }
+        let new = component(at + old.len())
+        let from_dir = folder_of(mut v, id, scratch)
+        let to_dir = folder_of(mut v, to, scratch)
+        // Opening the second folder may have closed the first to stay under the limit.
+        from_dir = folder_of(mut v, id, scratch)
+        if new.len() == 0 || from_dir < 0 || to_dir < 0 || how > 2 { return EINVAL }
+        if Files.renameat(from_dir, old, to_dir, new, if how == 1 { 4 } else { how }) != 0 { return failed() }
+        // The guest already has nodes for the moved files. This gives them their new names.
+        let _ = learn(mut v, to, new, scratch)
+        if how == 2 { let _ = learn(mut v, id, old, scratch) }
+        return 0
+    }
+    if op == 13 {
+        let from = peek(in_, 0)
+        let name = component(in_ + 8)
+        if name.len() == 0 { return EINVAL }
+        if place_of(mut v, from, scratch) is .Some(p) {
+            let from_dir = folder_of(mut v, p.parent, scratch)
+            let to_dir = folder_of(mut v, id, scratch)
+            from_dir = folder_of(mut v, p.parent, scratch)
+            if from_dir < 0 || to_dir < 0 { return ENOENT }
+            if Files.linkat(from_dir, p.name, to_dir, name, 0) != 0 { return failed() }
+        } else { return ESTALE }
+        size = 128
+        return put_entry(mut v, id, name, out, scratch, uid, gid)
+    }
+    if op == 14 {
+        let asked = peek32(in_)
+        if v.read_only && (asked & 0x203) != 0 { return EROFS }
+        let fd: i32 = -1
+        if place_of(mut v, id, scratch) is .Some(p) {
+            fd = Files.openat(folder_of(mut v, p.parent, scratch), p.name, 0x1000104 | (asked & 3).to_i32() | (if (asked & 0x200) != 0 { 0x400 } else { 0 }), 0)
+        } else { return ESTALE }
+        if fd < 0 { return failed() }
+        poke(out, 0, keep_file(mut v, fd, id))
+        poke(out, 1, 0)
+        size = 16
+        return 0
+    }
+    if op == 15 {
+        let fd = file_of(v, peek(in_, 0))
+        if fd < 0 { return EBADF }
+        let want = peek32(in_ + 16).to_u64()
+        let r = Files.pread(fd, out, if want > REPLY_MAX { REPLY_MAX } else { want }, peek(in_, 1).to_i64())
+        if r < 0 { return failed() }
+        size = r.to_u64()
+        return 0
+    }
+    if op == 16 {
+        let fd = file_of(v, peek(in_, 0))
+        let want = peek32(in_ + 16).to_u64()
+        if fd < 0 { return EBADF }
+        if want + 40 > n { return EINVAL }
+        let r = C.pwrite(fd, in_ + 40, want, peek(in_, 1).to_i64())
+        if r < 0 { return failed() }
+        poke(out, 0, r.to_u64())
+        size = 8
+        return 0
+    }
+    if op == 17 {
+        let fd = if v.nodes[0].dir >= 0 { v.nodes[0].dir } else { folder_of(mut v, 2, scratch) }
+        if Files.fstatfs(fd, scratch) != 0 { return failed() }
+        for i in 0..5 { poke(out, i, peek(scratch, 1 + i)) }
+        poke32(out + 40, peek32(scratch))
+        poke32(out + 44, 255)
+        poke32(out + 48, peek32(scratch))
+        poke32(out + 52, 0)
+        for i in 7..10 { poke(out, i, 0) }
+        size = 80
+        return 0
+    }
+    if op == 18 {
+        let h = peek(in_, 0)
+        let fd = file_of(v, h)
+        if fd >= 0 {
+            let _ = C.close(fd)
+            v.files[h] = OpenFile { fd: -1, node: 0 }
+        }
+        return 0
+    }
+    if op == 20 {
+        let fd = file_of(v, peek(in_, 0))
+        if fd < 0 { return EBADF }
+        return if Files.fsync(fd) == 0 { 0 } else { failed() }
+    }
+    if op == 25 || op == 30 || op == 38 { return 0 }
+    if op == 26 {
+        for i in 0..8 { poke(out, i, 0) }
+        poke32(out, 7)
+        poke32(out + 4, 31)
+        poke32(out + 8, peek32(in_ + 8))
+        // Large reads and writes, truncate on open, and dropping cached data when a file changed on the Mac.
+        poke32(out + 12, peek32(in_ + 12) & 0x441029)
+        poke32(out + 16, 16 | (12 << 16))
+        poke32(out + 20, 0x40000)
+        poke32(out + 24, 1)
+        poke32(out + 28, 64)
+        size = 64
+        return 0
+    }
+    if op == 27 {
+        let h = list(mut v, id, scratch)
+        if h < 0 { return -h }
+        poke(out, 0, h.to_u64())
+        poke(out, 1, 0)
+        size = 16
+        return 0
+    }
+    if op == 28 {
+        let h = peek(in_, 0)
+        if h >= v.listings.len() { return EBADF }
+        let at = peek(in_, 1)
+        let room = peek32(in_ + 16).to_u64()
+        if room > REPLY_MAX { room = REPLY_MAX }
+        while at < v.listings[h].len() {
+            let len = v.listings[h][at].name.len()
+            let whole = (24 + len + 7) & ~7
+            if size + whole > room { break }
+            let p = out + size
+            poke(p, 0, v.listings[h][at].ino)
+            poke(p, 1, at + 1)
+            poke32(p + 16, len.to_u32())
+            poke32(p + 20, v.listings[h][at].kind)
+            for i in 0..len { poke8(p + 24 + i, v.listings[h][at].name[i]) }
+            for i in 24 + len..whole { poke8(p + i, 0) }
+            size += whole
+            at += 1
+        }
+        return 0
+    }
+    if op == 29 {
+        let h = peek(in_, 0)
+        if h < v.listings.len() { v.listings[h] = [] }
+        return 0
+    }
+    ENOSYS
+}
+
+priv fn set_attr(mut v: Volume, id: u64, in_: u64, scratch: u64) -> i32 needs { Files, C, std.Unsafe } {
+    let what = peek32(in_)
+    if id == 0 || id > v.nodes.len() { return ENOENT }
+    let handle = if (what & 64) != 0 { file_of(v, peek(in_, 1)) } else { -1 }
+    // A folder without a place is the shared folder itself.
+    let up = v.nodes[id - 1].dir
+    let name: Vec<u8> = [46u8, 0]
+    if place_of(mut v, id, scratch) is .Some(p) {
+        up = folder_of(mut v, p.parent, scratch)
+        name = p.name
+    }
+    if (what & 8) != 0 {
+        let to = peek(in_, 2).to_i64()
+        let fd = handle
+        if fd < 0 {
+            if up < 0 { return ESTALE }
+            fd = Files.openat(up, name, 0x1000105, 0)
+            if fd < 0 { return failed() }
+        }
+        let r = Files.ftruncate(fd, to)
+        let e = if r == 0 { 0 } else { failed() }
+        if handle < 0 { let _ = C.close(fd) }
+        if e != 0 { return e }
+    }
+    if (what & 0x1b1) == 0 { return 0 }
+    if up < 0 { return ESTALE }
+    if (what & 1) != 0 && Files.fchmodat(up, name, (peek32(in_ + 68) & 0o7777).to_u16(), NOFOLLOW) != 0 { return failed() }
+    if (what & 0x1b0) != 0 {
+        poke(scratch, 0, peek(in_, 4))
+        poke(scratch, 1, if (what & 128) != 0 { 0xffffffffffffffff } else if (what & 16) != 0 { peek32(in_ + 56).to_u64() } else { 0xfffffffffffffffe })
+        poke(scratch, 2, peek(in_, 5))
+        poke(scratch, 3, if (what & 256) != 0 { 0xffffffffffffffff } else if (what & 32) != 0 { peek32(in_ + 60).to_u64() } else { 0xfffffffffffffffe })
+        if Files.utimensat(up, name, scratch, NOFOLLOW) != 0 { return failed() }
+    }
+    0
+}

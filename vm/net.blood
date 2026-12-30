@@ -1,0 +1,303 @@
+/// The Mac's side of the network. The guest's relay (guest/net.c) opens, fills, and closes numbered
+/// streams through registers, and each stream is one ordinary macOS socket. All socket calls happen on
+/// the CPU thread, when the guest asks, and none of them wait. A second thread only watches for sockets
+/// that have something to say, and raises an interrupt. It starts with the first use of the network.
+namespace flickvm;
+
+pub shareable extern service Net {
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn connect(fd: i32, at: u64, n: u32) -> i32 = "connect"
+    fn bind(fd: i32, at: u64, n: u32) -> i32 = "bind"
+    fn listen(fd: i32, queue: i32) -> i32 = "listen"
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
+    fn send(fd: i32, at: u64, n: u64, flags: i32) -> i64 = "send"
+    fn recv(fd: i32, at: u64, n: u64, flags: i32) -> i64 = "recv"
+    fn setsockopt(fd: i32, level: i32, option: i32, at: u64, n: u32) -> i32 = "setsockopt"
+    fn kqueue() -> i32 = "kqueue"
+    fn kevent(kq: i32, changes: u64, n: i32, events: u64, room: i32, timeout: u64) -> i32 = "kevent"
+    fn inet_pton(family: i32, @ptr text: [u8], out: u64) -> i32 = "inet_pton"
+    @c_symbol("flick_watch") fn watch_entry() -> std.ffi.CFn<fn(u64) -> u64>
+}
+
+/// A socket that listens on the Mac, and the port it leads to in the guest. Port 0 is `flick exec`.
+pub struct Port { fd: i32, guest: u64 }
+
+pub struct Sockets {
+    /// -1 until the network is used.
+    kq: i32
+    /// Socket of each stream, or -1. The guest numbers its own from 0, and accepted ones start at HALF.
+    streams: Vec<i32>
+    ports: Vec<Port>
+    dns: i32
+    sent: u64
+    /// Reaching the network was refused with --network none.
+    closed: bool
+}
+
+const NET_DEVICE: u64 = 0x0b001000
+const NET_IRQ: u32 = 33
+const N_OPEN: u64 = 0x00
+const N_SEND: u64 = 0x08
+const N_SENT: u64 = 0x10
+const N_SHUT: u64 = 0x18
+const N_CLOSE: u64 = 0x20
+const N_MORE: u64 = 0x28
+const N_DNS: u64 = 0x30
+const N_EVENT: u64 = 0x38
+const N_WHEN_WRITABLE: u64 = 0x40
+const E_DATA: u64 = 1
+const E_EOF: u64 = 2
+const E_WRITABLE: u64 = 3
+const E_RESET: u64 = 4
+const E_ACCEPT: u64 = 5
+const E_DNS: u64 = 6
+const S_NETOUT: u64 = 0x200000
+const S_NETIN: u64 = 0x280000
+const CHUNK: u64 = 0x40000
+const HALF: u64 = 1024
+const READABLE: u32 = 0xffff
+const WRITABLE: u32 = 0xfffe
+/// The addresses the guest sees for its gateway and for the Mac itself, as in Docker Desktop.
+const GATE_IP: u64 = 0xac110001
+const MAC_IP: u64 = 0xc0a841fe
+
+const T_NET_KQ: u64 = 14
+const T_NET_R: u64 = 15
+const T_NET_W: u64 = 16
+const T_NET: u64 = 0x2000
+
+fn no_sockets() -> Sockets { Sockets { kq: -1, streams: [], ports: [], dns: -1, sent: 0, closed: false } }
+
+/// Raises the interrupt when any socket is ready, then waits until the guest has seen all of them.
+priv fn watch(st: u64) needs { Hv, Net, C, std.Unsafe } {
+    let p = st + T_NET + 0x800
+    while true {
+        poll_slot(p, 0, peek(st, T_NET_KQ).to_i32())
+        let _ = C.poll(p, 1, -1)
+        let _ = Hv.set_irq(NET_IRQ, true)
+        let _ = C.read(peek(st, T_NET_R).to_i32(), p + 16, 1)
+    }
+}
+
+@c_fn("flick_watch")
+pub fn flick_watch(st: u64) -> u64 {
+    provide { std.Unsafe } { provide { Hv, Net, C } { watch(st) } }
+    0
+}
+
+priv fn start_net(st: u64, mut s: Sockets) needs { Net, Files, C, std.Unsafe } {
+    if s.kq >= 0 { return }
+    poke(st + T_NET, 0, 10240)
+    poke(st + T_NET, 1, 0x7fffffffffffffff)
+    let _ = Files.setrlimit(8, st + T_NET)
+    s.kq = Net.kqueue()
+    for _i in 0..2 * HALF { s.streams.push(-1) }
+    let (r, w) = pipe_pair()
+    poke(st, T_NET_KQ, s.kq.to_u64())
+    poke(st, T_NET_R, r.to_u64())
+    poke(st, T_NET_W, w.to_u64())
+    if C.thread(st + T_BYTE + 56, 0, Net.watch_entry(), st) != 0 { die("cannot start a thread") }
+}
+
+/// Asks to hear once when `fd` is ready. `who` comes back with the answer.
+priv fn when(st: u64, s: Sockets, fd: i32, filter: u32, who: u64) needs { Net, std.Unsafe } {
+    let e = st + T_NET + 0x40
+    poke(e, 0, fd.to_u64())
+    // Add, enable, and stay silent after one report.
+    poke32(e + 8, filter | (0x0085 << 16))
+    poke32(e + 12, 0)
+    poke(e, 2, 0)
+    poke(e, 3, who)
+    let _ = Net.kevent(s.kq, e, 1, 0, 0, 0)
+}
+
+priv fn prepare_socket(st: u64, fd: i32) needs { Net, C, std.Unsafe } {
+    let _ = C.fcntl(fd, 4, 4)
+    let _ = C.fcntl(fd, 2, 1)
+    poke32(st + T_NET, 1)
+    let _ = Net.setsockopt(fd, 6, 1, st + T_NET, 4)
+}
+
+/// Local sockets hold only 8 KB unless asked.
+priv fn widen(st: u64, fd: i32) needs { Net, std.Unsafe } {
+    poke32(st + T_NET, 0x80000)
+    for option in [0x1001i32, 0x1002] { let _ = Net.setsockopt(fd, 0xffff, option, st + T_NET, 4) }
+}
+
+/// Writes a socket address to `at` and answers its length.
+priv fn ipv4(at: u64, ip: u64, port: u64) -> u32 needs { std.Unsafe } {
+    poke(at, 0, 0)
+    poke(at, 1, 0)
+    poke8(at, 16)
+    poke8(at + 1, 2)
+    poke8(at + 2, (port >> 8 & 255).to_u8())
+    poke8(at + 3, (port & 255).to_u8())
+    for i in 0..4 { poke8(at + 4 + i, ((ip >> (24 - i * 8)) & 255).to_u8()) }
+    16
+}
+
+/// Writes the address of the Mac's own name server to `at`. Answers its length, or 0 when there is none.
+priv fn name_server(at: u64) -> u32 needs { Net, C, std.Unsafe } {
+    let fd = C.open(c"/etc/resolv.conf", 0x1000000)
+    if fd < 0 { return 0 }
+    let m = fresh(0x4000)
+    let n = C.read(fd, m, 0x3fff)
+    let _ = C.close(fd)
+    let line: Vec<u8> = []
+    for i in 0..(if n > 0 { n.to_u64() } else { 0 }) + 1 {
+        let b = peek8(m + i)
+        if b != '\n' && b != 0 { line.push(b); continue }
+        let word = "nameserver "
+        if line.len() > word.len() && line[..word.len()] == std.bytes.of_str(word) {
+            let host: Vec<u8> = [c for c in line[word.len()..] if c != ' ' && c != '\t']
+            host.push(0)
+            let _ = ipv4(at, 0, 53)
+            if Net.inet_pton(2, host, at + 4) == 1 { return 16 }
+            for k in 0..4 { poke(at, k, 0) }
+            poke8(at, 28)
+            poke8(at + 1, 30)
+            poke8(at + 3, 53)
+            if Net.inet_pton(30, host, at + 8) == 1 { return 28 }
+        }
+        line = []
+    }
+    0
+}
+
+priv fn listen_on(st: u64, mut s: Sockets, fd: i32, guest: u64) needs { Net, Files, C, std.Unsafe } {
+    start_net(st, mut s)
+    s.ports.push(Port { fd, guest })
+    when(st, s, fd, READABLE, 0x20000 + s.ports.len() - 1)
+}
+
+/// Opens the ports named with -p, and the way in for `flick exec`, before the command starts.
+fn publish(st: u64, mut s: Sockets) needs { Net, Files, C, std.Unsafe } {
+    let at = peek(st, T_SHARE) + S_REQ
+    let wanted: Vec<Vec<u64>> = []
+    while peek8(at) != 0 {
+        let tag = peek8(at)
+        let words: Vec<u64> = [0]
+        at += 1
+        while peek8(at) != 0 {
+            if tag != 'P' { } else if peek8(at) == ':' { words.push(0) } else { words[words.len() - 1] = words[words.len() - 1] * 10 + (peek8(at) - '0').to_u64() }
+            at += 1
+        }
+        at += 1
+        if tag == 'X' { s.closed = true }
+        if tag == 'P' && words.len() == 3 { wanted.push(words) }
+    }
+    if peek(st, T_EXEC) != 0 {
+        let fd = peek(st, T_EXEC).to_i32()
+        prepare_socket(st, fd)
+        listen_on(st, mut s, fd, 0)
+    }
+    // Without a network there are no ports either, as in Docker.
+    if s.closed { return }
+    for words in wanted {
+        let fd = Net.socket(2, 1, 0)
+        prepare_socket(st, fd)
+        let _ = Net.setsockopt(fd, 0xffff, 4, st + T_NET, 4)
+        let n = ipv4(st + T_NET, words[0], words[1])
+        if Net.bind(fd, st + T_NET, n) != 0 || Net.listen(fd, 128) != 0 { die("port ${words[1]} on this Mac is ${if last_error() == 48 { "already in use" } else { "not available" }}") }
+        listen_on(st, mut s, fd, words[2])
+    }
+}
+
+priv fn stream(s: Sockets, id: u64) -> i32 { if id < s.streams.len() { s.streams[id] } else { -1 } }
+
+fn net_write(st: u64, mut s: Sockets, reg: u64, v: u64) needs { Hv, Net, Files, C, std.Unsafe } {
+    // Without a network, only streams that came in from `flick exec` work.
+    if s.closed && (reg == N_OPEN || reg == N_DNS || s.kq < 0) { return }
+    start_net(st, mut s)
+    let share = peek(st, T_SHARE)
+    let id = v & 0xffff
+    let fd = stream(s, id)
+    if reg == N_OPEN {
+        if id >= HALF || fd >= 0 { die("the guest opened a bad stream") }
+        let ip = v >> 32
+        let port = (v >> 16) & 0xffff
+        let a = st + T_NET + 0x80
+        let n = if ip == GATE_IP && port == 53 { name_server(a) } else { ipv4(a, if ip == MAC_IP { 0x7f000001 } else { ip }, port) }
+        let new = Net.socket(if n == 28 { 30 } else { 2 }, 1, 0)
+        if new < 0 { die("too many connections") }
+        prepare_socket(st, new)
+        s.streams[id] = new
+        // A failure is reported as an event, like any later one.
+        let _ = Net.connect(new, a, n)
+        when(st, s, new, READABLE, id)
+    } else if reg == N_SEND {
+        let n = v >> 16
+        if n > 0x80000 { die("the guest sent a bad network length") }
+        s.sent = 0
+        if fd < 0 { return }
+        let r = Net.send(fd, share + S_NETOUT, n, 0)
+        // Anything but "not now" is a dead connection. Reading reports that, so accept and drop the bytes.
+        s.sent = if r >= 0 { r.to_u64() } else if last_error() == 35 || last_error() == 57 { 0 } else { n }
+    } else if reg == N_WHEN_WRITABLE { if fd >= 0 { when(st, s, fd, WRITABLE, id) } } else if reg == N_MORE { if fd >= 0 { when(st, s, fd, READABLE, id) } } else if reg == N_SHUT { if fd >= 0 { let _ = Net.shutdown(fd, 1) } } else if reg == N_CLOSE {
+        if fd < 0 { return }
+        if (v >> 16) != 0 {
+            poke32(st + T_NET, 1)
+            poke32(st + T_NET + 4, 0)
+            let _ = Net.setsockopt(fd, 0xffff, 0x80, st + T_NET, 8)
+        }
+        let _ = C.close(fd)
+        s.streams[id] = -1
+    } else if reg == N_DNS {
+        if v > 4096 { die("the guest sent a bad question") }
+        if s.dns < 0 {
+            let a = st + T_NET + 0x80
+            let n = name_server(a)
+            if n == 0 { return }
+            s.dns = Net.socket(if n == 28 { 30 } else { 2 }, 2, 0)
+            prepare_socket(st, s.dns)
+            let _ = Net.connect(s.dns, a, n)
+            when(st, s, s.dns, READABLE, 0x10000)
+        }
+        let _ = Net.send(s.dns, share + S_NETOUT, v, 0)
+    } else { die("the guest wrote to an unknown network register") }
+}
+
+fn net_read(st: u64, mut s: Sockets, reg: u64) -> u64 needs { Hv, Net, C, std.Unsafe } {
+    if reg == N_SENT { return s.sent }
+    if reg != N_EVENT { die("the guest read an unknown network register") }
+    if s.kq < 0 { return 0 }
+    let into = peek(st, T_SHARE) + S_NETIN
+    let e = st + T_NET + 0x100
+    let now = st + T_NET + 0x140
+    poke(now, 0, 0)
+    poke(now, 1, 0)
+    while Net.kevent(s.kq, 0, 0, e, 1, now) == 1 {
+        let who = peek(e, 3)
+        let writable = (peek32(e + 8) & 0xffff) == WRITABLE
+        if who >= 0x20000 {
+            let port = who - 0x20000
+            let fd = C.accept(s.ports[port].fd, 0, 0)
+            when(st, s, s.ports[port].fd, READABLE, who)
+            if fd < 0 { continue }
+            let id = HALF
+            while id < 2 * HALF && s.streams[id] >= 0 { id += 1 }
+            if id == 2 * HALF { let _ = C.close(fd); continue }
+            prepare_socket(st, fd)
+            if s.ports[port].guest == 0 { widen(st, fd) }
+            s.streams[id] = fd
+            return E_ACCEPT | (id << 8) | (s.ports[port].guest << 32)
+        }
+        if who == 0x10000 {
+            let n = Net.recv(s.dns, into, 0x10000, 0)
+            when(st, s, s.dns, READABLE, who)
+            if n > 0 { return E_DNS | (n.to_u64() << 32) }
+            continue
+        }
+        let fd = stream(s, who)
+        if fd < 0 { continue }
+        if writable { return E_WRITABLE | (who << 8) }
+        let n = Net.recv(fd, into, CHUNK, 0)
+        if n > 0 { return E_DATA | (who << 8) | (n.to_u64() << 32) }
+        if n == 0 { return E_EOF | (who << 8) }
+        if last_error() != 35 { return E_RESET | (who << 8) }
+        when(st, s, fd, READABLE, who)
+    }
+    let _ = Hv.set_irq(NET_IRQ, false)
+    tell(st, T_NET_W)
+    0
+}
